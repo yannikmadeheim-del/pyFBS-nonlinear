@@ -99,7 +99,7 @@ class FBS_SystemComplexStiffness(FBSSetup):
     Residual: R_1 = Q_rel_1 + B @ Y @ B^T @ K* @ Q_rel_1 - B @ Y @ F_ext_1 = 0
 
     Subclasses must implement external_term (see FBSSetup) and, for the physical
-    first-harmonic amplitudes a_j [m or rad] of shape (n_int,):
+    first-harmonic amplitudes a_j of shape (n_int,), in the units of the FRF:
         complex_stiffness(omega, amplitude)                      -> (n_int,) complex
         complex_stiffness_derivative_amplitude(omega, amplitude) -> (n_int,) complex
         complex_stiffness_derivative_omega(omega, amplitude)     -> (n_int,) complex
@@ -123,7 +123,7 @@ class FBS_SystemComplexStiffnessExperimental(FBS_SystemComplexStiffness):
 
     :param omega: frequency grid, strictly increasing, shape (P,) [rad/s]
     :param amplitude: amplitude grid of each DoF (column j for DoF j),
-        strictly increasing per column, shape (M, n_int) [m or rad]
+        strictly increasing per column, shape (M, n_int), in the units of the FRF
     :param K: complex stiffness k*_j(omega_p, a_mj), shape (P, M, n_int)
     """
 
