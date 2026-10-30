@@ -10,7 +10,7 @@ acts on the 12 interface DoFs as a diagonal, amplitude-dependent first-harmonic 
 
 interpolated by FBS_SystemComplexStiffnessExperimental and solved with ComplexStiffness.
 
-Excitation in y at the virtual point of the ControlArm tip (group 10), solved for several
+Excitation along F_DIR at the virtual point of the ControlArm tip (group 10), solved for several
 force levels. The linear sheets 'Constant linear' and 'Frequency dependent' of the table are
 solved once each: a linear joint gives the same scaled response at every force.
 Result: first-harmonic amplitude scaled by the force, one figure per entry of PLOTS.
@@ -42,8 +42,8 @@ LINEAR_MAPS = list(ds.LINEAR_SHEETS)             # linear sheets to solve, [] fo
 F_LO, F_HI = 1.2, 196.0              # continuation window [Hz]
 HARMONICS = [1]                      # ComplexStiffness is a first-harmonic law
 SAMPLE_NUMBER = 37
-FORCE_LEVELS = [0.1, 0.2, 0.5, 1.0, 2.0]
-
+FORCE_LEVELS = [0.1, 0.2, 0.5, 1.0, 2.0]   # excitation amplitudes F0 [N]
+F_DIR = (0.0, 1.0, 0.0)              # VP force direction, global axes, unit length
 
 PLOTS = {f"Sensor {sensor}": [f"Subframe Sensor {sensor} {axis}" for axis in "xyz"]
          for sensor in ("left", "middle", "right")}
@@ -73,7 +73,7 @@ def solve(stiffness_table, F0):
     :param F0: excitation amplitude [N]
     :return: FBSProblem, solution set
     """
-    system = ds.Subframe_ControlArmStiffnessMap(*stiffness_table, F0=F0,
+    system = ds.Subframe_ControlArmStiffnessMap(*stiffness_table, F0=F0, F_dir=F_DIR,
                                                 sample_number=SAMPLE_NUMBER)
     problem = FBSProblem(system, ds.provider, ComplexStiffness())
     solver = HarmonicBalanceMethod(harmonics=HARMONICS, freq_domain_ode=problem,

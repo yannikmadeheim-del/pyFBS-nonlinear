@@ -87,7 +87,7 @@ Bf[6:12, n_in_SF + 6:n_in_SF + 12] = -np.eye(6)
 SENSORS = ("left", "middle", "right")
 out_full = {name: np.flatnonzero(vpt_SF.df_chn.Name.str.startswith(f"Sensor {name}"))
             for name in SENSORS}
-inp_full = n_in_SF + 13          # excitation: ControlArm, VP10, fy
+inp_vp = n_in_SF + 12            # excitation: ControlArm VP10, force columns [fx fy fz mx my mz]
 
 # names of all output channels, in the row order of the FRF
 channel_names = np.array([f"Subframe {name}" for name in vpt_SF.df_chn.Name]
@@ -195,16 +195,18 @@ class Subframe_ControlArmStiffnessMap(FBS_SystemComplexStiffnessExperimental):
     """Both bushings as a tabulated complex stiffness k*_j(omega, a_j), diagonal on all
     12 interface DoFs (see stiffness_map for the table layout)."""
 
-    def __init__(self, omega_grid, amplitude_grid, K_table, F0=1.0, sample_number=256, omega_ref=1.0):
+    def __init__(self, omega_grid, amplitude_grid, K_table, F0=1.0, F_dir=(0.0, 1.0, 0.0),
+                 sample_number=256, omega_ref=1.0):
         super().__init__(omega_grid, amplitude_grid, K_table)   # stores, checks, builds the splines
         self.B_coupling = Bc
         self.B_coupling_f = Bf
         self.sample_number = sample_number
         self.omega_ref = omega_ref      # free-free: not the first eigenfrequency (~0 Hz)
-        self.out_full, self.inp_full = out_full, inp_full
+        self.out_full = out_full
         self.F0 = F0
+        self.F_dir = np.asarray(F_dir, float)   # (fx, fy, fz) of the VP force, unit length
 
     def external_term(self, tau):
         f = np.zeros((len(tau), N_in, 1))      # forces live in the input space
-        f[:, self.inp_full, 0] = self.F0 * np.cos(tau)
+        f[:, inp_vp:inp_vp + 3, 0] = self.F0 * self.F_dir * np.cos(tau)[:, None]
         return f

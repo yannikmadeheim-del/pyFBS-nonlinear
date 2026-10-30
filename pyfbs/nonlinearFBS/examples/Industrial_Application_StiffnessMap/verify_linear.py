@@ -27,6 +27,7 @@ F_LO, F_HI = 1.2, 196.0              # continuation window [Hz]
 HARMONICS = [1]                      # ComplexStiffness is a first-harmonic law
 SAMPLE_NUMBER = 37
 FORCE_LEVELS = [1.0, 100.0]          # excitation amplitudes [N]
+F_DIR = (0.0, 1.0, 0.0)              # VP force direction, global axes, unit length
 
 freq_table = ds.rubber_mount_map()["freq"]
 omega_table = 2 * np.pi * freq_table
@@ -46,7 +47,7 @@ def continuation(F0, K):
     :return: omega (N,) [rad/s], first-harmonic channel response (N, 9) [mm]
     """
     system = ds.Subframe_ControlArmStiffnessMap(*ds.flat_table(K, freq_table),
-                                                F0=F0, sample_number=SAMPLE_NUMBER)
+                                                F0=F0, F_dir=F_DIR, sample_number=SAMPLE_NUMBER)
     problem = FBSProblem(system, ds.provider, ComplexStiffness())
     solver = HarmonicBalanceMethod(harmonics=HARMONICS, freq_domain_ode=problem,
                                    corrector_parameterization=ArcLengthParameterization,
@@ -81,7 +82,7 @@ def direct_solve(omega, F0, K):
     """
     K_spline = CubicSpline(omega_table, K, axis=0)
     F = np.zeros((ds.N_in, 1))
-    F[ds.inp_full, 0] = F0
+    F[ds.inp_vp:ds.inp_vp + 3, 0] = F0 * np.asarray(F_DIR)
     u1 = np.empty((len(omega), len(channels)), dtype=complex)
     out_dofs, in_dofs = np.arange(ds.N_out), np.arange(ds.N_in)
     for i, w in enumerate(omega):
