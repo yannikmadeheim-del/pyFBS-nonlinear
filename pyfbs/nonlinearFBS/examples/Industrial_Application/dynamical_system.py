@@ -56,7 +56,10 @@ MK_CA.frf_synth(chn_CA, imp_CA, f_start=f_start, f_end=f_end,
                 static_correction=False)
 
 # --- Virtual points --------------------------------------------------------------
-vpt_SF = pyfbs.interface.VPT(chn_SF, imp_SF, df_vp, df_vpref)
+# the tip VP (group 10) and its channels/impacts exist only on the ControlArm
+G_EXC = 10
+vpt_SF = pyfbs.interface.VPT(chn_SF, imp_SF, df_vp.query("Grouping != @G_EXC"),
+                             df_vpref.query("Grouping != @G_EXC"))
 vpt_CA = pyfbs.interface.VPT(chn_CA, imp_CA, df_vp, df_vpref)
 vpt_SF.apply_vpt(MK_SF.freq, MK_SF.frf)
 vpt_CA.apply_vpt(MK_CA.freq, MK_CA.frf)
@@ -66,17 +69,19 @@ omega = 2 * np.pi * freq
 
 # channel and impact grids are not collocated, so Y is rectangular:
 # rows = channels (outputs), columns = impacts (inputs)
-n_out_SF, n_in_SF = vpt_SF.frf.shape[1], vpt_SF.frf.shape[2]     # 15, 12
-n_out_CA, n_in_CA = vpt_CA.frf.shape[1], vpt_CA.frf.shape[2]     # 12, 13
-N_out = n_out_SF + n_out_CA                                       # 27
-N_in  = n_in_SF + n_in_CA                                         # 25
+n_out_SF, n_in_SF = vpt_SF.frf.shape[1], vpt_SF.frf.shape[2]     # 21, 12
+n_out_CA, n_in_CA = vpt_CA.frf.shape[1], vpt_CA.frf.shape[2]     # 18, 18
+N_out = n_out_SF + n_out_CA                                       # 39
+N_in  = n_in_SF + n_in_CA                                         # 30
 
 Y = np.zeros((len(freq), N_out, N_in), dtype=complex)
 Y[:, :n_out_SF, :n_in_SF] = vpt_SF.frf
 Y[:, n_out_SF:, n_in_SF:] = vpt_CA.frf
 
 # --- Coupling --------------------------------------------------------------------
-# VPT DoFs per substructure, sorted by grouping: [VP1 (0:6) | VP2 (6:12) | pass-through (12:)]
+# VPT DoFs per substructure, sorted by grouping:
+#   Subframe   [VP1 (0:6) | VP2 (6:12) | output sensors (12:)]
+#   ControlArm [VP1 (0:6) | VP2 (6:12) | VP10 (12:18)]
 # Bc (compatibility) acts on the channels, Bf (equilibrium) on the impacts
 Bc = np.zeros((N_IF, N_out))
 Bc[0:6,  0:6]                        =  np.eye(6)
@@ -90,8 +95,8 @@ Bf[0:6,  n_in_SF + 0:n_in_SF + 6]  = -np.eye(6)
 Bf[6:12, 6:12]                     =  np.eye(6)
 Bf[6:12, n_in_SF + 6:n_in_SF + 12] = -np.eye(6)
 
-out_full = 12                    # output sensor: Subframe, group 10, x
-inp_full = n_in_SF + 12          # excitation: ControlArm, group 20
+out_full = 12                    # output sensor: Subframe, group 20 (Sensor middle), x
+inp_vp = n_in_SF + 12            # excitation: ControlArm VP10, force columns [fx fy fz mx my mz]
 
 M_TO_MM = 1e3
 
@@ -120,13 +125,15 @@ class Subframe_ControlArm(FBS_System):
     """
     is_real_valued = True
 
-    def __init__(self, k, c, alpha=0.0, beta=0.0, F0=1.0, sample_number=256, omega_ref=1.0):
+    def __init__(self, k, c, alpha=0.0, beta=0.0, F0=1.0, F_dir=(0.0, 1.0, 0.0),
+                 sample_number=256, omega_ref=1.0):
         self.B_coupling = Bc
         self.B_coupling_f = Bf
         self.sample_number = sample_number
         self.omega_ref = omega_ref      # free-free: not the first eigenfrequency (~0 Hz)
-        self.out_full, self.inp_full = out_full, inp_full
+        self.out_full = out_full
         self.F0 = F0
+        self.F_dir = np.asarray(F_dir, float)   # (fx, fy, fz) of the VP force, unit length
         self.k = np.broadcast_to(np.asarray(k, float), (N_IF,)).copy()
         self.c = np.broadcast_to(np.asarray(c, float), (N_IF,)).copy()
         self.alpha = np.broadcast_to(np.asarray(alpha, float), (N_IF,)).copy()
@@ -134,7 +141,7 @@ class Subframe_ControlArm(FBS_System):
 
     def external_term(self, tau):
         f = np.zeros((len(tau), N_in, 1))      # forces live in the input space
-        f[:, self.inp_full, 0] = self.F0 * np.cos(tau)
+        f[:, inp_vp:inp_vp + 3, 0] = self.F0 * self.F_dir * np.cos(tau)[:, None]
         return f
 
     # u_rel_dot is already the physical velocity

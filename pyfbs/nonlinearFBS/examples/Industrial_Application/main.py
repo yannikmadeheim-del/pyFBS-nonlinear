@@ -6,8 +6,8 @@ point with 6 DoF (VPT), so the bushing law acts on 12 interface DoFs:
 
     f = k u + c v + alpha u^3 + beta v^3        (diagonal, per DoF)
 
-Excitation on the ControlArm (impact group 20), response at the sensor on the
-Subframe (group 10). Result: first-harmonic accelerance for the sensor channels x, y, z.
+Excitation: force on the ControlArm virtual point (group 10) along F_DIR, response at the
+sensor on the Subframe (group 20). Result: first-harmonic accelerance for the sensor channels x, y, z.
 Units as in the FE model: mm, N.
 """
 
@@ -32,7 +32,8 @@ ALPHA_TRANS, ALPHA_ROT = -5e9, -5e2      # N/m^3, N*m/rad^3
 BETA_TRANS, BETA_ROT = 1e3, 1e-3         # N*s^3/m^3, N*m*s^3/rad^3
 
 F0 = 1000.0                          # excitation amplitude [N]
-OUT_CH = {"x": 12, "y": 13, "z": 14}     # output sensor channels (Subframe, group 10)
+F_DIR = (-0.05350373458516386, -0.9486340478194893, 0.3118185268758923)   # VP force direction, global axes (old impact)
+OUT_CH = {"x": 12, "y": 13, "z": 14}     # output sensor channels (Subframe, group 20)
 
 # --- System and solver -----------------------------------------------------------
 bushing = ds.bushing_parameters_from_si(K_TRANS, K_ROT, C_TRANS, C_ROT,
@@ -40,7 +41,7 @@ bushing = ds.bushing_parameters_from_si(K_TRANS, K_ROT, C_TRANS, C_ROT,
 w_lo, w_hi = 2 * np.pi * F_LO, 2 * np.pi * F_HI
 
 provider = ExperimentalFRF(ds.omega, ds.Y)
-system = ds.Subframe_ControlArm(**bushing, F0=F0, sample_number=SAMPLE_NUMBER)
+system = ds.Subframe_ControlArm(**bushing, F0=F0, F_dir=F_DIR, sample_number=SAMPLE_NUMBER)
 
 HarmonicBalanceMethod.update_dependencies(HARMONICS, SAMPLE_NUMBER)   # before FBSProblem
 problem = FBSProblem(system, provider, AFT())
