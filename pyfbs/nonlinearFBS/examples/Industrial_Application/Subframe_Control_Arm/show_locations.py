@@ -14,11 +14,10 @@ import pandas as pd
 
 import pyfbs
 
-HERE = Path(__file__).resolve().parent
-DATA = HERE / "Subframe_Control_Arm"
+DATA = Path(__file__).resolve().parent
 xlsx = DATA / "Measurements" / "measurements.xlsx"
 
-G_RESPONSE, G_EXCITE = 10, 20        # output sensor (Subframe), excitation (ControlArm)
+G_RESPONSE, G_EXCITE = 20, 10        # output sensor (Subframe), excitation (ControlArm)
 POS = ["Position_1", "Position_2", "Position_3"]
 DIR = ["Direction_1", "Direction_2", "Direction_3"]
 
@@ -56,14 +55,14 @@ imp_exc = sheets["Impacts_ControlArm"].query("Grouping == @G_EXCITE")
 size = 40
 view.show_vp(df_vp, size=6)
 view.show_chn(chn_out, size=size)
-view.show_imp(imp_exc, size=size)
+# view.show_imp(imp_exc, size=size)
 # labels at the free arrow ends: channels start at the sensor, impacts end at the impact point
 view.plot.add_point_labels(chn_out[POS].to_numpy() + size * chn_out[DIR].to_numpy(),
-                           ["x", "y", "z"], font_size=14, show_points=False,
+                           chn_out["Name"].tolist(), font_size=14, show_points=False,
                            shape=None, always_visible=True)
-view.plot.add_point_labels(imp_exc[POS].to_numpy() - size * imp_exc[DIR].to_numpy(),
-                           ["F"], font_size=14, show_points=False,
-                           shape=None, always_visible=True)
+# view.plot.add_point_labels(imp_exc[POS].to_numpy() - size * imp_exc[DIR].to_numpy(),
+#                            imp_exc["Name"].tolist(), font_size=14, show_points=False,
+#                            shape=None, always_visible=True)
 view.plot.add_axes()                 # global coordinate system
 view.plot.isometric_view()
 
