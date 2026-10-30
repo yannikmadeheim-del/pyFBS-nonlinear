@@ -30,15 +30,14 @@ from pyfbs.nonlinearFBS import (
 #   freq       (P,)        measurement frequencies [Hz]
 #   amplitude  (M, 6)      amplitude levels per DoF [mm or rad]
 #   K          (P, M, 6)   complex dynamic stiffness k' + i k'' [N/mm or N*mm/rad]
-BUSHING_1 = dict(freq=np.array([]), amplitude=np.empty((0, 6)), K=np.empty((0, 0, 6), dtype=complex))
-BUSHING_2 = dict(freq=np.array([]), amplitude=np.empty((0, 6)), K=np.empty((0, 0, 6), dtype=complex))
+BUSHING_1 = BUSHING_2 = ds.rubber_mount_map()    # both bushings use the same mount
 
 # --- Parameters ---------------------------------------------------------------
-F_LO, F_HI = 5.0, 1000.0             # continuation window [Hz]
+F_LO, F_HI = 5.0, 195.0              # continuation window [Hz]
 HARMONICS = [1]                      # ComplexStiffness is a first-harmonic law
 SAMPLE_NUMBER = 37
 
-F0 = 1000.0                          # excitation amplitude [N]
+F0 = 30.0                            # excitation amplitude [N]; the axial table ends at 0.071 mm
 OUT_CH = {"x": 12, "y": 13, "z": 14}     # output sensor channels (Subframe, group 10)
 
 # --- Stiffness table ----------------------------------------------------------

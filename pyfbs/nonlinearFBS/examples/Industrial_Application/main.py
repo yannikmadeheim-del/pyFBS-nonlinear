@@ -58,7 +58,7 @@ ss = solver.solve_and_continue(
     angular_frequency_range=[w_lo, w_hi],
     solver_kwargs={"maximum_iterations": 200, "absolute_tolerance": 1e-8},
     step_length_adaptation_kwargs={"base": 2.0, "initial_step_length": 0.01,
-                                   "maximum_step_length": .0,
+                                   "maximum_step_length": 10,
                                    "minimum_step_length": 1e-6,
                                    "goal_number_of_iterations": 3},
     jacobian_update_frequency=1, verbose=True)

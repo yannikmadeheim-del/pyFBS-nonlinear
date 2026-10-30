@@ -97,6 +97,35 @@ inp_full = n_in_SF + 12          # excitation: ControlArm, group 20
 
 
 # --- Bushing stiffness maps ------------------------------------------------------
+MOUNT_XLSX = HERE / "Rubber_mount_data_complexAmplitude.xlsx"
+M_TO_MM = 1e3
+
+# sheet directions in VP order [ux, uy, uz, rx, ry, rz]: the sheet's z is the sleeve axis,
+# which is the global x axis at both bushings
+MOUNT_DOFS = ["z", "x", "y", "rz", "rx", "ry"]
+
+
+def rubber_mount_map(path=MOUNT_XLSX):
+    """Read the sheet 'Amplitude dependent' into the dict expected by stiffness_map.
+
+    Uses the column 'Relative peak motion' as amplitude and K' + i K'' as stiffness.
+    The sheet gives rotations in mrad and Nm/rad; they are returned in rad and N*mm/rad.
+    """
+    df = pd.read_excel(path, sheet_name="Amplitude dependent", header=9)
+    freq = np.sort(df["Frequency [Hz]"].unique()).astype(float)
+    n_levels = df["Strain amplitude [%]"].nunique()
+
+    amplitude = np.empty((n_levels, 6))
+    K = np.empty((len(freq), n_levels, 6), dtype=complex)
+    for j, dof in enumerate(MOUNT_DOFS):
+        table = df[df["Direction"] == dof].pivot(index="Frequency [Hz]",
+                                                 columns="Strain amplitude [%]")
+        scale = M_TO_MM if dof.startswith("r") else 1.0
+        K[:, :, j] = (table["Storage stiffness K'"] + 1j * table["Loss stiffness K''"]).to_numpy() * scale
+        amplitude[:, j] = table["Relative peak motion"].iloc[0].to_numpy() / scale
+    return dict(freq=freq, amplitude=amplitude, K=K)
+
+
 def stiffness_map(bushing_1, bushing_2):
     """Stack the maps of both bushings into one table on the 12 interface DoFs.
 
