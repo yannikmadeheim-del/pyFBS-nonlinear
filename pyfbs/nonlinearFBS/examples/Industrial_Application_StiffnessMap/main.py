@@ -11,10 +11,9 @@ acts on the 12 interface DoFs as a diagonal, amplitude-dependent first-harmonic 
 interpolated by FBS_SystemComplexStiffnessExperimental and solved with ComplexStiffness.
 
 Excitation in y at the virtual point of the ControlArm tip (group 10), solved for several
-force levels. Result: first-harmonic amplitude scaled by the force at the three output
-sensors on the Subframe (group 20), one figure per sensor with the channels x, y, z.
-The linear sheets 'Constant linear' and 'Frequency dependent' of the table are solved once
-each and added as one curve: a linear joint gives the same scaled amplitude at every force.
+force levels. The linear sheets 'Constant linear' and 'Frequency dependent' of the table are
+solved once each: a linear joint gives the same scaled response at every force.
+Result: first-harmonic amplitude scaled by the force, one figure per entry of PLOTS.
 Units as in the FE model: mm, N, rad.
 """
 
@@ -28,24 +27,29 @@ from pyfbs.nonlinearFBS import (
 )
 
 # --- Bushing stiffness maps ---------------------------------------------------
+# Workbook of each bushing, in the layout of ds.MOUNT_XLSX. For another layout, build the
+# dicts BUSHING_1 and BUSHING_2 yourself:
 # DoF order [ux, uy, uz, rx, ry, rz] in the VP frame; both bushings share freq and
 # the number of amplitude levels M.
 #   freq       (P,)        table frequencies [Hz]
 #   amplitude  (M, 6)      amplitude levels per DoF [mm or rad]
 #   K          (P, M, 6)   complex dynamic stiffness k' + i k'' [N/mm or N*mm/rad]
-BUSHING_1 = BUSHING_2 = ds.rubber_mount_map()    # both bushings use the same mount
+TABLE_1 = TABLE_2 = ds.MOUNT_XLSX                # both bushings use the same mount
+BUSHING_1, BUSHING_2 = ds.rubber_mount_map(TABLE_1), ds.rubber_mount_map(TABLE_2)
+LINEAR_MAPS = list(ds.LINEAR_SHEETS)             # linear sheets to solve, [] for none
 
 # --- Parameters ---------------------------------------------------------------
-F_LO, F_HI = 1.2, 196.0              # continuation window [Hz]: the full table, 1-200 Hz
+F_LO, F_HI = 1.2, 196.0              # continuation window [Hz]
 HARMONICS = [1]                      # ComplexStiffness is a first-harmonic law
 SAMPLE_NUMBER = 37
-
-# excitation amplitudes [N]: above 2 N the torsion of both bushings (rx) leaves the table;
-# the table starts at zero amplitude, and 0.09 N reaches its first non-zero level
 FORCE_LEVELS = [0.1, 0.2, 0.5, 1.0, 2.0]
 
-LINEAR_STYLES = {"Constant linear": dict(color="k", ls="--"),
-                 "Frequency dependent": dict(color="0.45", ls=":")}
+
+PLOTS = {f"Sensor {sensor}": [f"Subframe Sensor {sensor} {axis}" for axis in "xyz"]
+         for sensor in ("left", "middle", "right")}
+
+LINEAR_STYLES = {"Constant linear": dict(color="k", ls="--", lw=1.2),
+                 "Frequency dependent": dict(color="0.45", ls=":", lw=1.2)}
 
 # --- Stiffness table ----------------------------------------------------------
 table = ds.stiffness_map(BUSHING_1, BUSHING_2)
@@ -94,20 +98,19 @@ def solve(stiffness_table, F0):
 
 
 Nt = Fourier.number_of_time_samples
-channels = np.concatenate(list(ds.out_full.values()))
 
 
-def scaled_channel_amplitudes(problem, ss, F0):
-    """Channel amplitudes |U| / F0 [mm/N] per continuation point, keyed by channel.
+def scaled_response(problem, ss, F0):
+    """Complex first-harmonic response U / F0 of all channels, shape (points, N_out).
 
     compute_full_response recovers all channels from the interface gap (Newton unknown).
     """
-    u1 = np.array([problem.compute_full_response(four, w).coefficients[0, channels, 0]
+    u1 = np.array([problem.compute_full_response(four, w).coefficients[0, :, 0]
                    for four, w in zip(ss.fourier, ss.omega)]) * 2.0 / Nt     # 1st harmonic [mm]
-    return dict(zip(channels, np.abs(u1).T / F0))
+    return u1 / F0
 
 
-results = {}                         # F0 -> (f [Hz], scaled channel amplitudes [mm/N])
+curves = {}                          # label -> (f [Hz], scaled response)
 print("F0 [N]   largest amplitude / largest tabulated level   DoF   f [Hz]")
 for F0 in FORCE_LEVELS:
     problem, ss = solve(table, F0)
@@ -120,27 +123,28 @@ for F0 in FORCE_LEVELS:
     f = np.asarray(ss.omega) / (2 * np.pi)
     print(f"{F0:6.2f}   {ratio[i_point, j_dof]:43.3f}   {j_dof:3d}   {f[i_point]:6.1f}")
 
-    results[F0] = (f, scaled_channel_amplitudes(problem, ss, F0))
+    curves[f"{F0:g} N"] = (f, scaled_response(problem, ss, F0))
 
 # --- Linear maps --------------------------------------------------------------
-linear = {}                          # sheet -> (f [Hz], scaled channel amplitudes [mm/N])
-for sheet in ds.LINEAR_SHEETS:
+for sheet in LINEAR_MAPS:
     freq_table = BUSHING_1["freq"]
-    problem, ss = solve(ds.flat_table(ds.linear_stiffness(sheet, freq_table), freq_table), 1.0)
-    linear[sheet] = (np.asarray(ss.omega) / (2 * np.pi), scaled_channel_amplitudes(problem, ss, 1.0))
+    K_linear = ds.linear_stiffness(sheet, freq_table, TABLE_1, TABLE_2)
+    problem, ss = solve(ds.flat_table(K_linear, freq_table), 1.0)
+    curves[sheet] = (np.asarray(ss.omega) / (2 * np.pi), scaled_response(problem, ss, 1.0))
 
 # --- Plot ---------------------------------------------------------------------
+row = {str(name): i for i, name in enumerate(ds.channel_names)}
+
 # continuation order, not sorted: a nonlinear response can fold over
-for sensor, channels in ds.out_full.items():
-    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(8, 8), num=f"Sensor {sensor}")
-    for ax, channel, name in zip(axes, channels, "xyz"):
-        for F0, (f, amplitude) in results.items():
-            ax.semilogy(f, amplitude[channel], label=f"{F0:g} N")
-        for sheet, (f, amplitude) in linear.items():
-            ax.semilogy(f, amplitude[channel], lw=1.2, label=sheet, **LINEAR_STYLES[sheet])
-        ax.set_ylabel(fr"$|U_{{{name}}}|\, /\, F_0$  [mm/N]")
+for figure, names in PLOTS.items():
+    fig, axes = plt.subplots(len(names), 1, sharex=True, figsize=(8, 8), num=figure, squeeze=False)
+    axes = axes[:, 0]
+    for ax, name in zip(axes, names):
+        for label, (f, U) in curves.items():
+            ax.semilogy(f, np.abs(U[:, row[name]]), label=label, **LINEAR_STYLES.get(label, {}))
+        ax.set_title(name, fontsize="medium")
+        ax.set_ylabel(r"$|U|\, /\, F_0$  [mm/N]")
         ax.grid(True, which="both", alpha=0.3)
-    axes[0].set_title(f"Output: Sensor {sensor} (Subframe)")
     axes[0].legend(ncol=4, fontsize="small")
     axes[-1].set_xlabel("f [Hz]")
     axes[-1].set_xlim(F_LO, F_HI)

@@ -39,7 +39,7 @@ HarmonicBalanceMethod.update_dependencies(HARMONICS, SAMPLE_NUMBER)   # before F
 
 
 def continuation(F0, K):
-    """Downward sweep through the same path as main.py, on a table flat in amplitude.
+    """Downward sweep on a table flat in amplitude.
 
     :param F0: excitation amplitude [N]
     :param K: complex stiffness, shape (P, 12)
