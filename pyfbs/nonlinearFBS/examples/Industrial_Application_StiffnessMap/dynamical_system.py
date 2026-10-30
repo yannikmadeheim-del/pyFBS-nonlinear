@@ -1,6 +1,6 @@
 """
 Subframe + ControlArm, coupled by two rubber bushings whose dynamic stiffness comes
-from a measured stiffness map k*_j(f, a_j) per DoF.
+from a tabulated stiffness map k*_j(f, a_j) per DoF.
 
 Each bushing is condensed to one virtual point with 6 DoF (VPT), so the map acts on
 12 interface DoFs:
@@ -29,8 +29,8 @@ N_IF = 12            # 2 bushings x 6 DoF
 # free-free substructures: f_start > 0 skips the rigid-body poles;
 # only the first harmonic is retained, so f_end must cover 1.02 * f_hi
 no_modes = 100
-modal_damping = 0.01
-f_start, f_end, f_resolution = 0.1, 2000.0, 1.0
+modal_damping = 0.0001
+f_start, f_end, f_resolution = 0.1, 250.0, 1.0
 
 # --- Substructures ---------------------------------------------------------------
 MK_SF = pyfbs.mck.Model.from_ansys(str(fem / "Subframe.rst"), str(fem / "Subframe.full"),
@@ -58,7 +58,9 @@ MK_CA.frf_synth(chn_CA, imp_CA, f_start=f_start, f_end=f_end,
                 static_correction=False)
 
 # --- Virtual points --------------------------------------------------------------
-vpt_SF = pyfbs.interface.VPT(chn_SF, imp_SF, df_vp, df_vpref)
+# VP10 (excitation) exists on the ControlArm only: on the Subframe it would add 6 empty DoFs
+vpt_SF = pyfbs.interface.VPT(chn_SF, imp_SF, df_vp.query("Grouping in [1, 2]"),
+                             df_vpref.query("Grouping in [1, 2]"))
 vpt_CA = pyfbs.interface.VPT(chn_CA, imp_CA, df_vp, df_vpref)
 vpt_SF.apply_vpt(MK_SF.freq, MK_SF.frf)
 vpt_CA.apply_vpt(MK_CA.freq, MK_CA.frf)
@@ -68,17 +70,18 @@ omega = 2 * np.pi * freq
 
 # channel and impact grids are not collocated, so Y is rectangular:
 # rows = channels (outputs), columns = impacts (inputs)
-n_out_SF, n_in_SF = vpt_SF.frf.shape[1], vpt_SF.frf.shape[2]     # 15, 12
-n_out_CA, n_in_CA = vpt_CA.frf.shape[1], vpt_CA.frf.shape[2]     # 12, 13
-N_out = n_out_SF + n_out_CA                                       # 27
-N_in  = n_in_SF + n_in_CA                                         # 25
+n_out_SF, n_in_SF = vpt_SF.frf.shape[1], vpt_SF.frf.shape[2]     # 21, 12
+n_out_CA, n_in_CA = vpt_CA.frf.shape[1], vpt_CA.frf.shape[2]     # 18, 18
+N_out = n_out_SF + n_out_CA                                       # 39
+N_in  = n_in_SF + n_in_CA                                         # 30
 
 Y = np.zeros((len(freq), N_out, N_in), dtype=complex)
 Y[:, :n_out_SF, :n_in_SF] = vpt_SF.frf
 Y[:, n_out_SF:, n_in_SF:] = vpt_CA.frf
 
 # --- Coupling --------------------------------------------------------------------
-# VPT DoFs per substructure, sorted by grouping: [VP1 (0:6) | VP2 (6:12) | pass-through (12:)]
+# VPT DoFs sorted by grouping: Subframe [VP1 (0:6) | VP2 (6:12) | output sensors (12:21)],
+# ControlArm [VP1 (0:6) | VP2 (6:12) | VP10 (12:18)]
 # Bc (compatibility) acts on the channels, Bf (equilibrium) on the impacts
 Bc = np.zeros((N_IF, N_out))
 Bc[0:6,  0:6]                        =  np.eye(6)
@@ -92,8 +95,11 @@ Bf[0:6,  n_in_SF + 0:n_in_SF + 6]  = -np.eye(6)
 Bf[6:12, 6:12]                     =  np.eye(6)
 Bf[6:12, n_in_SF + 6:n_in_SF + 12] = -np.eye(6)
 
-out_full = 12                    # output sensor: Subframe, group 10, x
-inp_full = n_in_SF + 12          # excitation: ControlArm, group 20
+# output sensors on the Subframe (group 20): channels [x, y, z] of each sensor
+SENSORS = ("left", "middle", "right")
+out_full = {name: np.flatnonzero(vpt_SF.df_chn.Name.str.startswith(f"Sensor {name}"))
+            for name in SENSORS}
+inp_full = n_in_SF + 13          # excitation: ControlArm, VP10, fy
 
 
 # --- Bushing stiffness maps ------------------------------------------------------
