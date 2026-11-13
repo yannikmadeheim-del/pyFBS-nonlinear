@@ -199,7 +199,19 @@ class FourierOmegaPoint(object):
         if self.RI is None:
             self.RI = vstack((self.fourier.__array__(), self.omega))
         return self.RI
-    
+
+    def with_coefficients(self, fourier: Fourier):
+        """A new point at the same omega with other coefficients. The caches that depend
+        only on omega are carried over; all others start empty."""
+        point = FourierOmegaPoint(fourier, self.omega)
+        point.Y_cache = self.Y_cache
+        point.dY_cache = self.dY_cache
+        point.BY_cache = self.BY_cache
+        point.Yr_cache = self.Yr_cache
+        point.Fext_admr_cache = self.Fext_admr_cache
+        point.BYBT_RI_cache = self.BYBT_RI_cache
+        return point
+
     def adimensional_time_derivative_RI(self) -> array:
         adimensional_time_derivative = self.fourier.get_adimensional_time_derivative()
         R = vstack(adimensional_time_derivative.real)

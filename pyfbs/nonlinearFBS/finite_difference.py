@@ -59,7 +59,7 @@ class FiniteDifferenceJacobian:
                 if s==0:
                     return base_value
                 else:
-                    disturbed_point = FourierOmegaPoint(Fourier.new_from_RI(state + direction*s), x.omega)
+                    disturbed_point = x.with_coefficients(Fourier.new_from_RI(state + direction*s))
                     disturbed_residual = self.residual_func(disturbed_point)
                     return disturbed_residual
             jacobian[:, [j]] = self.fd_scheme.quotient(evaluate, step)
