@@ -60,6 +60,12 @@ from .core import (
     HarmonicBalanceMethod,
 )
 
+from .finite_difference import (
+    ForwardDifference,
+    CentralDifference,
+    FiniteDifferenceJacobian
+)
+
 __all__ = [
     "FBSSetup", "FBS_System", "FBS_SystemComplexStiffness", "FBS_SystemComplexStiffnessExperimental",
     "Fourier", "Fourier_Real", "FourierOmegaPoint",
@@ -73,4 +79,5 @@ __all__ = [
     "TangentPredictorTwo", "TangentPredictorBordered",
     "StepLengthAdaptation", "ExponentialAdaptation", "BiExponentialAdaptation",
     "SolutionSet", "FrequencySweepResult", "HarmonicBalanceMethod",
+    "ForwardDifference", "CentralDifference", "FiniteDifferenceJacobian",
 ]

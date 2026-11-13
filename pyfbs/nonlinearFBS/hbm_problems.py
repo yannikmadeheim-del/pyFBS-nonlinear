@@ -4,6 +4,7 @@ from numpy import eye
 from .frequency_domain import Fourier, Fourier_Real, FourierOmegaPoint, block_diag_stack_to_RI
 from .frf_provider import FRFProvider
 from .nonlinear_method import NonlinearMethod
+from .finite_difference import FiniteDifferenceJacobian
 
 
 class FBSProblem:
@@ -21,7 +22,7 @@ class FBSProblem:
     dR/dω:     B dY (B^T F_nl - F_ext) + Y_r dF_nl/dω   (complex, then to RI)
     """
 
-    def __init__(self, fbs, frf_provider: FRFProvider, method: NonlinearMethod):
+    def __init__(self, fbs, frf_provider: FRFProvider, method: NonlinearMethod, finite_difference=None):
         """
         :param fbs: FBS_System subclass supplying B_coupling, external_term and
             (with AFT) the interface force law + Jacobians. If the channel and
@@ -31,10 +32,15 @@ class FBSProblem:
             its n_dofs must match the B_coupling column count.
         :param method: NonlinearMethod (AFT / DLFTContact / DLFTContactAFT);
             method.bind(self) lets the DLFT methods read the admittance caches.
+        :param finite_difference: None for analytic Jacobians; ForwardDifference/CentralDifference
+            for Residual-Jacobian evaluations through finite differences
         """
         self.ode = fbs
         self.frf_provider = frf_provider
         self.method = method
+        self.finite_difference = finite_difference
+        if self.finite_difference is not None:
+            self.FD = FiniteDifferenceJacobian(self.compute_residue_RI, self.finite_difference)
 
         # The residual R = Q_rel + Y_r F_nl - F_adm lives in displacements, so
         # the provider must synthesize receptance; mobility/accelerance would
@@ -149,19 +155,27 @@ class FBSProblem:
         return np.concatenate((R.real.reshape(-1, 1), R.imag.reshape(-1, 1)))
 
     def compute_jacobian_of_residue_RI(self, x: FourierOmegaPoint) -> np.ndarray:
-        J_nl_RI = self.method.compute_J_int_RI(x, self.ode)
-        return eye(self.real_dimension) + self._get_BYBT_RI(x) @ J_nl_RI
+        if self.finite_difference is not None:
+            dR_RI = self.FD.wrt_coefficients(x)
+        else:
+            J_nl_RI = self.method.compute_J_int_RI(x, self.ode)
+            dR_RI = eye(self.real_dimension) + self._get_BYBT_RI(x) @ J_nl_RI
+        return dR_RI
 
     def compute_derivative_wrt_omega_RI(self, x: FourierOmegaPoint) -> np.ndarray:
-        Fnl = self.method.compute_F_int(x, self.ode).reshape(
-            Fourier.number_of_harmonics, self.d_int, 1)
-        BdY = self.B @ self._get_dY(x)                                  # (Nh, n_int, d_total)
-        dF_nl_dw_RI = self.method.compute_dF_int_domega_RI(x, self.ode)
-        # reinterpret the RI vector [Re; Im] as a complex per-harmonic stack
-        dF_nl_dw = (dF_nl_dw_RI[:self.complex_dimension]
-                    + 1j * dF_nl_dw_RI[self.complex_dimension:]).reshape(Fnl.shape)
-        dR = BdY @ (self.B_f.T @ Fnl - self.F_ext) + self._get_Yr(x) @ dF_nl_dw
-        return np.concatenate((dR.real.reshape(-1, 1), dR.imag.reshape(-1, 1)))
+        if self.finite_difference is not None:
+            dR_RI = self.FD.wrt_omega(x)
+        else:
+            Fnl = self.method.compute_F_int(x, self.ode).reshape(
+                Fourier.number_of_harmonics, self.d_int, 1)
+            BdY = self.B @ self._get_dY(x)                                  # (Nh, n_int, d_total)
+            dF_nl_dw_RI = self.method.compute_dF_int_domega_RI(x, self.ode)
+            # reinterpret the RI vector [Re; Im] as a complex per-harmonic stack
+            dF_nl_dw = (dF_nl_dw_RI[:self.complex_dimension]
+                        + 1j * dF_nl_dw_RI[self.complex_dimension:]).reshape(Fnl.shape)
+            dR = BdY @ (self.B_f.T @ Fnl - self.F_ext) + self._get_Yr(x) @ dF_nl_dw
+            dR_RI = np.concatenate((dR.real.reshape(-1, 1), dR.imag.reshape(-1, 1)))
+        return dR_RI
 
     def compute_full_response(self, fourier: Fourier, omega: float) -> Fourier:
         """Post-processing: full response for all d_total DOFs from a converged x_r.
