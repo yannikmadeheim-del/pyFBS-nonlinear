@@ -1,5 +1,6 @@
 from .corrector_step import (
     NewtonRaphson,
+    NewtonKrylov,
     CorrectorParameterization,
     OrthogonalParameterization,
     ArcLengthParameterization,
@@ -11,6 +12,8 @@ from .predictor_step import (
     TangentPredictorOne,
     TangentPredictorTwo,
     TangentPredictorBordered,
+    TangentPredictorKrylov,
+    SecantPredictor,
     StepLengthAdaptation,
     ExponentialAdaptation,
     BiExponentialAdaptation,
@@ -18,6 +21,7 @@ from .predictor_step import (
 
 __all__ = [
     "NewtonRaphson",
+    "NewtonKrylov",
     "CorrectorParameterization",
     "OrthogonalParameterization",
     "ArcLengthParameterization",
@@ -26,6 +30,8 @@ __all__ = [
     "TangentPredictorOne",
     "TangentPredictorTwo",
     "TangentPredictorBordered",
+    "TangentPredictorKrylov",
+    "SecantPredictor",
     "StepLengthAdaptation",
     "ExponentialAdaptation",
     "BiExponentialAdaptation",

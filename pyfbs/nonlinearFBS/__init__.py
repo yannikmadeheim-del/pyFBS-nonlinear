@@ -38,6 +38,7 @@ from .hbm_problems import FBSProblem
 
 from .numerical_continuation.corrector_step import (
     NewtonRaphson,
+    NewtonKrylov,
     CorrectorParameterization,
     OrthogonalParameterization,
     ArcLengthParameterization,
@@ -49,6 +50,8 @@ from .numerical_continuation.predictor_step import (
     TangentPredictorOne,
     TangentPredictorTwo,
     TangentPredictorBordered,
+    TangentPredictorKrylov,
+    SecantPredictor,
     StepLengthAdaptation,
     ExponentialAdaptation,
     BiExponentialAdaptation,
@@ -66,6 +69,17 @@ from .finite_difference import (
     FiniteDifferenceJacobian
 )
 
+from .JFNK import (
+    EpsilonParameter,
+    NitsolStep,
+    JacobianVectorProduct,
+    FiniteDifferenceJVP,
+    Preconditioner,
+    IdentityPreconditioner,
+    KrylovSolver,
+    ScipyGMRES,
+)
+
 __all__ = [
     "FBSSetup", "FBS_System", "FBS_SystemComplexStiffness", "FBS_SystemComplexStiffnessExperimental",
     "Fourier", "Fourier_Real", "FourierOmegaPoint",
@@ -73,11 +87,14 @@ __all__ = [
     "FRFProvider", "NumericalFRF", "ExperimentalFRF", "ModalVPFRF",
     "NonlinearMethod", "AFT", "DLFTContact", "DLFTContactAFT", "ComplexStiffness",
     "FBSProblem",
-    "NewtonRaphson", "CorrectorParameterization",
+    "NewtonRaphson", "NewtonKrylov", "CorrectorParameterization",
     "OrthogonalParameterization", "ArcLengthParameterization",
     "Predictor", "TangentPredictorRobust", "TangentPredictorOne",
     "TangentPredictorTwo", "TangentPredictorBordered",
+    "TangentPredictorKrylov", "SecantPredictor",
     "StepLengthAdaptation", "ExponentialAdaptation", "BiExponentialAdaptation",
     "SolutionSet", "FrequencySweepResult", "HarmonicBalanceMethod",
     "ForwardDifference", "CentralDifference", "FiniteDifferenceJacobian",
+    "EpsilonParameter", "NitsolStep", "JacobianVectorProduct", "FiniteDifferenceJVP",
+    "Preconditioner", "IdentityPreconditioner", "KrylovSolver", "ScipyGMRES",
 ]

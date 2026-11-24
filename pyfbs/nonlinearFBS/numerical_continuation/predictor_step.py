@@ -4,6 +4,7 @@ import numpy as np
 from numpy import vdot, sign
 from numpy.linalg import norm
 from scipy.linalg import null_space
+from ..JFNK.krylov_solver import ScipyGMRES
 
 
 def _scaled_inputs(jacobian, reference_direction, dscale):
@@ -31,6 +32,18 @@ def _physical_tangent(tangent, reference, scale):
 class Predictor(object):
     def compute_predictor_vector():
         pass
+
+class SecantPredictor(Predictor):
+    autonomous = False
+
+    @staticmethod
+    def compute_predictor_vector(jacobian, reference_direction, dscale=None, **_):
+        if dscale is None:
+            scale = np.ones_like(reference_direction)
+        else:
+            scale = np.asarray(dscale, float).reshape(-1, 1)
+        reference_direction_scaled = reference_direction/ scale
+        return _physical_tangent(reference_direction_scaled, reference_direction_scaled, scale)
 
 
 class TangentPredictorRobust(Predictor):
@@ -116,6 +129,35 @@ class TangentPredictorBordered(Predictor):
                 return None
             tangent = basis @ (basis.T @ reference)
         return _physical_tangent(tangent, reference, scale)
+
+class TangentPredictorKrylov(Predictor):
+    """Bordered tangent [J_R*sigma; (r/sigma).T] w = [0; 1], solved by a Krylov
+    method. J_R is only available through the corrector's linearized
+    JacobianVectorProduct, passed in as `jacobian`."""
+    autonomous = False
+
+    @staticmethod
+    def compute_predictor_vector(jacobian, reference_direction, dscale=None,
+                                 krylov_solver=None, **_):
+        krylov_solver = ScipyGMRES() if krylov_solver is None else krylov_solver
+        if dscale is None:
+            scale = np.ones_like(reference_direction)
+        else:
+            scale = np.asarray(dscale, float).reshape(-1, 1)
+        reference_scaled = reference_direction / scale
+        n = len(reference_scaled) - 1
+
+        # same point, finite-difference step chosen in the predictor's scaling
+        jacobian.store_parameters(jacobian.function, jacobian.x, jacobian.residual, scale)
+
+        def apply_A(w):
+            return np.vstack((jacobian.evaluate_JVP(scale * w)[:n],
+                              reference_scaled.T @ w))
+
+        b = np.zeros((n + 1, 1))
+        b[-1] = 1.0
+        w, converged, iterations = krylov_solver.solve(apply_A, b)
+        return _physical_tangent(w, reference_scaled, scale)
 
 
 class StepLengthAdaptation(object):

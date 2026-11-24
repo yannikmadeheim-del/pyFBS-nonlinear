@@ -15,14 +15,17 @@ class SolutionSet(object):
 	the continuation step length that produced each point."""
 	def __init__(self, solution: FourierOmegaPoint = None, iterations: int = 0, step_length: float = 0.0):
 		self.fourier, self.omega, self.iterations, self.step_length = [], [], [], []
+		self.krylov_iterations = []   # per point; None for a corrector without Krylov solver
 		if solution is not None:
 			self.append(solution, iterations, step_length)
-		
-	def append(self, solution: FourierOmegaPoint, iterations: int, step_length: float):
+
+	def append(self, solution: FourierOmegaPoint, iterations: int, step_length: float,
+			   krylov_iterations: int = None):
 		self.fourier.append(solution.fourier)
 		self.omega.append(solution.omega)
 		self.iterations.append(iterations)
 		self.step_length.append(step_length)
+		self.krylov_iterations.append(krylov_iterations)
    
 	def __len__(self):
 		return len(self.omega)
@@ -97,8 +100,10 @@ class HarmonicBalanceMethod:
 		
 		if not return_extended_jacobian:
 			return solution, iterations, success, jacobian
+		if not isinstance(jacobian, np.ndarray):
+			return solution, iterations, success, jacobian
 		derivative_omega = self.freq_domain_ode.compute_derivative_wrt_omega_RI(solution)
-		
+
 		return \
 			solution, \
 			iterations, \
@@ -307,7 +312,7 @@ class HarmonicBalanceMethod:
 				predictor_kwargs["remove_direction"] = phase_shift_direction / norm(phase_shift_direction)
     
 			predictor_vector: np.ndarray = self.predictor.compute_predictor_vector(
-				jacobian = jacobian[:self.freq_domain_ode.real_dimension],
+				jacobian = jacobian[:self.freq_domain_ode.real_dimension] if isinstance(jacobian, np.ndarray) else jacobian,
 				reference_direction = reference_direction,
 				dscale = coordinate_scale,
     			**predictor_kwargs,
@@ -333,6 +338,7 @@ class HarmonicBalanceMethod:
 					dscale = coordinate_scale
 				)
 
+				krylov_start = len(getattr(solver, "krylov_iter", []))
 				solution, iterations, success, jacobian = solver.solve(predicted_solution, return_jacobian=True)
 				count_min_step_length += step_length_adaptation.update_step_length(iterations) # do this check before
     
@@ -349,7 +355,9 @@ class HarmonicBalanceMethod:
 				print("Total solving time:", time()-t0, "seconds")
 				return solution_set
 
-			solution_set.append(solution, iterations, step_length_adaptation.step_length)
+			# Krylov iterations of the accepted corrector solve, summed over its Newton steps
+			krylov_iterations = sum(solver.krylov_iter[krylov_start:]) if hasattr(solver, "krylov_iter") else None
+			solution_set.append(solution, iterations, step_length_adaptation.step_length, krylov_iterations)
 
 			sweep_upward = initial_reference_direction is None or initial_reference_direction.omega > 0
 			if sweep_upward:
@@ -358,7 +366,8 @@ class HarmonicBalanceMethod:
 				progress = (angular_frequency_range[-1]-solution.omega)/(angular_frequency_range[-1]-angular_frequency_range[0])
 
 			if verbose:
-				print("progress {:.3f} %".format(100*progress), f"\tsolution points: {solution_number}/{maximum_number_of_solutions}", f"\titerations {iterations}", "\tΔω {:.2e}".format(predictor_vector[-1,0]), end="\r")
+				krylov = "" if krylov_iterations is None else f"\tKrylov iterations {krylov_iterations}"
+				print("progress {:.3f} %".format(100*progress), f"\tsolution points: {solution_number}/{maximum_number_of_solutions}", f"\tNewton iterations {iterations}", krylov, "\tΔω {:.2e}".format(predictor_vector[-1,0]), end="\r")
 
 			if  not (angular_frequency_range[0] <= solution.omega <= angular_frequency_range[-1]):
 				print(f"\nTerminate: outside frequency range after {solution_number+1} solutions")

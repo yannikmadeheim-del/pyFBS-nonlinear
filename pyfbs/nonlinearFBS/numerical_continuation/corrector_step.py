@@ -3,6 +3,10 @@
 import numpy as np
 from numpy import vdot, asarray
 from numpy.linalg import norm, solve
+from ..JFNK.directional_derivative import FiniteDifferenceJVP
+from ..JFNK.preconditioner import IdentityPreconditioner
+from ..JFNK.krylov_solver import ScipyGMRES
+
 
 class NewtonRaphson(object):
 	"""Damped Newton with lazy Jacobian reuse for the (extended) continuation
@@ -123,6 +127,41 @@ class NewtonRaphson(object):
 		
 		print(f"Newton-Raphson: maximum iterations reached ({self.maximum_iterations})")
 		return self.get_failed_result(return_jacobian)
+
+class NewtonKrylov(NewtonRaphson):
+	def __init__(self, func, jacobian, maximum_iterations, absolute_tolerance, jacobian_vector_product=None, preconditioner=None, krylov_solver=None, **kwargs):
+		super().__init__(func, jacobian, maximum_iterations, absolute_tolerance, **kwargs)
+		self.jvp = FiniteDifferenceJVP() if jacobian_vector_product is None else jacobian_vector_product
+		self.preconditioner = IdentityPreconditioner() if preconditioner is None else preconditioner
+		self.krylov_solver = ScipyGMRES() if krylov_solver is None else krylov_solver
+		self.krylov_iter = []
+		self.compute_jacobian = lambda x: None
+		self.jacobian = None
+
+	def update_jacobian(self, iteration: int):
+		self.jvp.store_parameters(self.compute_residue, self.x, self.residue, self.column_scale)
+		self.preconditioner.update(self.compute_residue, self.x, self.residue, self.column_scale)
+
+	def compute_increment(self):
+		scale = np.ones((len(self.residue),1)) if self.column_scale is None else self.column_scale
+		def right(y):
+			return scale * self.preconditioner.apply_inverse(y)
+		def apply_A(y):
+			return self.jvp.evaluate_JVP(right(y))
+		y, converged, iterations = self.krylov_solver.solve(apply_A, self.residue)
+		self.delta = right(y)
+		self.krylov_iter.append(iterations)
+
+	def get_converged_result(self, iteration: int, return_jacobian: bool):
+		if not return_jacobian:
+			return self.x, iteration, True
+		# linearize at the converged point, so the predictor can use J·v there
+		self.jvp.store_parameters(self.compute_residue, self.x, self.residue, self.column_scale)
+		return self.x, iteration, True, self.jvp
+
+	def get_failed_result(self, return_jacobian: bool):
+		return (self.x, self.maximum_iterations, False, self.jvp) if return_jacobian \
+			else (self.x, self.maximum_iterations, False)
 
 class CorrectorParameterization(object):
 	"""
