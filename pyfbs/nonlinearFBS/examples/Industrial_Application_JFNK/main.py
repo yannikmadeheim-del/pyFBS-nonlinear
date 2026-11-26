@@ -4,11 +4,13 @@ ControlArm, coupled by two bushings with a cubic spring-damper law on the 12 int
 
     f = k u + c v + alpha u^3        (diagonal, per DoF)
 
-AFT with harmonics 1, 3, 5, 7. The same branch is traced with two solver pipelines:
+AFT with harmonics 1, 3, 5, 7. The same branch is traced with three solver pipelines:
 
     analytic    NewtonRaphson + TangentPredictorBordered; dense analytic Jacobian, LU solve
     JFNK        NewtonKrylov + TangentPredictorKrylov; GMRES, J*v by forward differences
                 of the residual, no preconditioner
+    JFNK secant NewtonKrylov + SecantPredictor; corrector as JFNK, the predictor steps along
+                the secant through the last two solution points
 
 Result: scaled first-harmonic response at one sensor channel, and a table of solution
 points, Newton iterations, Krylov iterations (JFNK corrector only) and run time per pipeline.
@@ -29,7 +31,8 @@ from pyfbs.nonlinearFBS import (
     Fourier, FourierOmegaPoint, FBSProblem, FBS_System, ModalVPFRF, AFT,
     HarmonicBalanceMethod, ArcLengthParameterization,
     NewtonRaphson, TangentPredictorBordered,
-    NewtonKrylov, TangentPredictorKrylov, FiniteDifferenceJVP, IdentityPreconditioner, ScipyGMRES,
+    NewtonKrylov, TangentPredictorKrylov, SecantPredictor,
+    FiniteDifferenceJVP, IdentityPreconditioner, ScipyGMRES,
 )
 
 # --- Parameters ---------------------------------------------------------------
@@ -42,14 +45,16 @@ OUT_CHANNEL = "Subframe Sensor middle y"
 HARMONICS = [1, 3, 5, 7]
 
 # corrector, predictor and extra corrector settings of each pipeline
+JFNK_KWARGS = {"jacobian_vector_product": FiniteDifferenceJVP(),
+               "preconditioner": IdentityPreconditioner(),
+               "krylov_solver": ScipyGMRES(relative_tolerance=1e-6)}
 PIPELINES = {
     "analytic": dict(corrector=NewtonRaphson, predictor=TangentPredictorBordered, solver_kwargs={}),
-    "JFNK": dict(corrector=NewtonKrylov, predictor=TangentPredictorKrylov,
-                 solver_kwargs={"jacobian_vector_product": FiniteDifferenceJVP(),
-                                "preconditioner": IdentityPreconditioner(),
-                                "krylov_solver": ScipyGMRES(relative_tolerance=1e-6)}),
+    "JFNK": dict(corrector=NewtonKrylov, predictor=TangentPredictorKrylov, solver_kwargs=JFNK_KWARGS),
+    "JFNK secant": dict(corrector=NewtonKrylov, predictor=SecantPredictor, solver_kwargs=JFNK_KWARGS),
 }
-STYLES = {"analytic": dict(color="k", lw=2.0), "JFNK": dict(color="C3", ls="--")}
+STYLES = {"analytic": dict(color="k", lw=2.0), "JFNK": dict(color="C3", ls="--"),
+          "JFNK secant": dict(color="C0", ls=":")}
 
 
 def per_dof(trans, rot):
