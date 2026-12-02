@@ -10,15 +10,21 @@ against one provider built from the block-stacked modal data.
 FBSProblem_inc_rigid: without rigid pairs identical to FBSProblem; analytic
 Jacobian and dR/domega against central differences; linear coupling against
 the closed-form LM-FBS solution.
+
+Amplitude-dependent substructures: a substructure with a grounded cubic spring
+(exact first-harmonic admittance), rigidly coupled to a linear one, against a
+monolithic first-harmonic solution; analytic Jacobian including the amplitude
+column and rows against central differences.
 """
 import numpy as np
 import pytest
 from scipy.linalg import block_diag
+from scipy.optimize import brentq
 
 from pyfbs.nonlinearFBS import (
-    AFT, BlockDiagonalFRF, CombinedJointLaw, ComplexStiffness, DLFTContact, DLFTContactAFT, ExtendedOmegaPoint,
+    AFT, AmplitudeFRFProvider, BlockDiagonalFRF, CombinedJointLaw, ComplexStiffness, DLFTContact, DLFTContactAFT, ExtendedOmegaPoint,
     FBSProblem, FBSProblem_inc_rigid, FBS_System, FBS_SystemComplexStiffness,
-    Fourier, FourierOmegaPoint, HarmonicBalanceMethod, NumericalFRF, SolutionSet,
+    FRFProvider, Fourier, FourierOmegaPoint, HarmonicBalanceMethod, NumericalFRF, SolutionSet,
     block_diag_stack_to_RI,
 )
 
@@ -271,10 +277,11 @@ def _state_scale():
 
 
 def _random_extended_point(problem, seed=3, omega=OMEGA):
+    """Random state; amplitudes (if any) are drawn last, physical size 1e-3."""
     rng = np.random.default_rng(seed)
-    return ExtendedOmegaPoint(Fourier(_random_coefficients(rng, problem.n_J, _state_scale())),
-                              Fourier(_random_coefficients(rng, problem.n_rig, 0.5 * SAMPLE_NUMBER)),
-                              np.zeros(problem.n_a), omega)
+    fourier = Fourier(_random_coefficients(rng, problem.n_J, _state_scale()))
+    lambda_rig = Fourier(_random_coefficients(rng, problem.n_rig, 0.5 * SAMPLE_NUMBER))
+    return ExtendedOmegaPoint(fourier, lambda_rig, rng.uniform(0.5e-3, 2.0e-3, problem.n_a), omega)
 
 
 def _central_difference_jacobian(problem, point):
@@ -518,3 +525,232 @@ def test_combined_law_invalid_configurations_are_rejected():
     HarmonicBalanceMethod.update_dependencies(np.array([1, 3]), SAMPLE_NUMBER)
     with pytest.raises(ValueError):          # stiffness map needs harmonics = [1]
         FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_K=np.eye(2), stiffness_law=stiffness))
+
+
+
+# ---------------------------------------------------------------------------
+# amplitude-dependent substructures
+# ---------------------------------------------------------------------------
+
+def _chain(n, m, k):
+    """n masses m in a row joined by springs k; the first mass is grounded."""
+    M = m * np.eye(n)
+    K = k * (2.0 * np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1))
+    K[-1, -1] = k
+    return M, K
+
+
+class _CubicGroundFRF(AmplitudeFRFProvider):
+    """Test helper: (M, C, K) with a cubic spring f = alpha q_c^3 from the
+    control DoF c to ground, Y = (K + 3/4 alpha a^2 e_c e_c^T - w^2 M + i w C)^-1."""
+
+    def __init__(self, M, C, K, alpha, control_dof):
+        self.M, self.C, self.K, self.alpha, self._control_dof = M, C, K, alpha, control_dof
+
+    @property
+    def n_dofs(self):
+        return self.M.shape[0]
+
+    @property
+    def control_dof(self):
+        return self._control_dof
+
+    def _Y(self, omega, amplitude):
+        Z = self.K - omega ** 2 * self.M + 1j * omega * self.C
+        Z[self._control_dof, self._control_dof] += 0.75 * self.alpha * amplitude ** 2
+        return np.linalg.inv(Z)
+
+    def compute_FRF(self, omega, amplitude, harmonics, out_dofs, in_dofs):
+        self._check_first_harmonic(harmonics)
+        return self._Y(omega, amplitude)[np.ix_(out_dofs, in_dofs)][None]
+
+    def compute_FRF_derivative(self, omega, amplitude, harmonics, out_dofs, in_dofs, Y_cache):
+        self._check_first_harmonic(harmonics)
+        Y = self._Y(omega, amplitude)
+        return (-Y @ (-2.0 * omega * self.M + 1j * self.C) @ Y)[np.ix_(out_dofs, in_dofs)][None]
+
+    def compute_FRF_derivative_amplitude(self, omega, amplitude, harmonics, out_dofs, in_dofs):
+        self._check_first_harmonic(harmonics)
+        Y = self._Y(omega, amplitude)
+        c = self._control_dof
+        return (-1.5 * self.alpha * amplitude * Y[:, [c]] @ Y[[c], :])[np.ix_(out_dofs, in_dofs)][None]
+
+
+class _MatrixFRF(FRFProvider):
+    """Test helper: linear admittance (K - w^2 M + i w C)^-1 per harmonic."""
+
+    def __init__(self, M, C, K):
+        self.M, self.C, self.K = M, C, K
+        self.frf_type = "receptance"
+
+    @property
+    def n_dofs(self):
+        return self.M.shape[0]
+
+    def _Y(self, omega):
+        return np.linalg.inv(self.K - omega ** 2 * self.M + 1j * omega * self.C)
+
+    def compute_FRF(self, omega, harmonics, out_dofs, in_dofs):
+        return np.array([self._Y(n * omega)[np.ix_(out_dofs, in_dofs)] for n in harmonics])
+
+    def compute_FRF_derivative(self, omega, harmonics, out_dofs, in_dofs, Y_cache):
+        blocks = []
+        for n in harmonics:
+            Y = self._Y(n * omega)
+            dZ = -2.0 * n * omega * self.M + 1j * self.C                 # d/domega of Z(n omega), times n
+            blocks.append((-n * Y @ dZ @ Y)[np.ix_(out_dofs, in_dofs)])
+        return np.array(blocks)
+
+
+class _DuffingCoupled(FBS_System):
+    """A: 3 masses, cubic spring from A0 to ground (control DoF A0, excitation
+    on A0). B: linear chain of 3 masses. Pairs A1-B0 and A2-B2; a diagonal
+    cubic spring-damper law is available for compliant pairs."""
+
+    def __init__(self, alpha=5.0e9):
+        self.M_A, self.K_A = _chain(3, 1.0, 1.0e4)
+        self.C_A = 2.0e-5 * self.K_A
+        self.M_B, self.K_B = _chain(3, 0.5, 2.0e4)
+        self.C_B = 2.0e-5 * self.K_B
+        self.alpha = alpha
+        self.B_coupling = np.zeros((2, 6))
+        self.B_coupling[0, 1], self.B_coupling[0, 3] = 1.0, -1.0
+        self.B_coupling[1, 2], self.B_coupling[1, 5] = 1.0, -1.0
+        self.F = np.zeros(6)
+        self.F[0] = 1.0
+        self.sample_number = SAMPLE_NUMBER
+        self.omega_ref = 60.0
+        self.k, self.k3, self.c = 1.0e3, 1.0e9, 0.5
+
+    def external_term(self, tau):
+        return self.F[None, :, None] * np.cos(tau)[:, None, None]
+
+    def interface_force(self, u_rel, udot_rel, tau):
+        return self.k * u_rel + self.k3 * u_rel ** 3 + self.c * udot_rel
+
+    def jacobian_interface_force(self, u_rel, udot_rel, tau):
+        return (self.k + 3.0 * self.k3 * u_rel[:, :, 0][:, :, None] ** 2) * np.eye(u_rel.shape[1])
+
+    def jacobian_interface_force_qdot(self, u_rel, udot_rel, tau):
+        return self.c * np.ones_like(u_rel) * np.eye(u_rel.shape[1])
+
+    def provider(self, alpha=None):
+        alpha = self.alpha if alpha is None else alpha
+        return BlockDiagonalFRF([_CubicGroundFRF(self.M_A, self.C_A, self.K_A, alpha, control_dof=0),
+                                 _MatrixFRF(self.M_B, self.C_B, self.K_B)])
+
+    def monolithic_response(self, omega, amplitude):
+        """First-harmonic response of the rigidly assembled system (A1 = B0, A2 = B2)
+        at a given amplitude of the cubic spring, physical phasors of all 6 DoFs."""
+        L = np.zeros((6, 4))
+        for dof, assembled in enumerate([0, 1, 2, 1, 3, 2]):
+            L[dof, assembled] = 1.0
+        Z_A = self.K_A - omega ** 2 * self.M_A + 1j * omega * self.C_A
+        Z_A[0, 0] += 0.75 * self.alpha * amplitude ** 2
+        Z_B = self.K_B - omega ** 2 * self.M_B + 1j * omega * self.C_B
+        Z = block_diag(Z_A, Z_B)
+        return L @ np.linalg.solve(L.T @ Z @ L, L.T @ self.F)
+
+
+@pytest.fixture
+def first_harmonic():
+    HarmonicBalanceMethod.update_dependencies(np.array([1]), SAMPLE_NUMBER)
+
+
+def _newton(problem, point, iterations=30):
+    for _ in range(iterations):
+        residue = problem.compute_residue_RI(point)
+        if np.abs(residue).max() < 1e-15 * SAMPLE_NUMBER:
+            break
+        step = np.linalg.solve(problem.compute_jacobian_of_residue_RI(point), residue)
+        point = (point - step).at_omega(point.omega)
+    return point
+
+
+@pytest.mark.parametrize("variant", ["aft-rigid", "combined"])
+def test_amplitude_jacobian_matches_central_differences(first_harmonic, variant):
+    system = _DuffingCoupled()
+    if variant == "aft-rigid":
+        problem = FBSProblem_inc_rigid(system, system.provider(), AFT(), rigid_pairs=[1])
+    else:
+        method = CombinedJointLaw(L_A=np.array([[1.0, 0.0]]), aft_law=system,
+                                  L_K=np.array([[0.0, 1.0]]), stiffness_law=_TwoSubstructuresStiffness())
+        problem = FBSProblem_inc_rigid(system, system.provider(), method)
+    assert problem.n_a == 1
+    point = _random_extended_point(problem)
+
+    numeric_state, numeric_omega = _central_difference_jacobian(problem, point)
+    analytic_state = problem.compute_jacobian_of_residue_RI(_random_extended_point(problem))
+    analytic_omega = problem.compute_derivative_wrt_omega_RI(_random_extended_point(problem))
+    assert analytic_state.shape == (problem.real_dimension, problem.real_dimension)
+    np.testing.assert_allclose(analytic_state, numeric_state, rtol=0, atol=1e-6 * np.abs(analytic_state).max())
+    np.testing.assert_allclose(analytic_omega, numeric_omega, rtol=0, atol=1e-6 * np.abs(analytic_omega).max())
+
+
+def test_amplitude_layer_matches_monolithic_first_harmonic(first_harmonic):
+    system = _DuffingCoupled(alpha=1.0e12)
+    problem = FBSProblem_inc_rigid(system, system.provider(), None, rigid_pairs=[0, 1])
+    omega = 56.0                          # 0.8 x first resonance (69.8 rad/s): hardening lowers the amplitude
+
+    linear_amplitude = abs(system.monolithic_response(omega, 0.0)[0])
+    amplitude = brentq(lambda a: a - abs(system.monolithic_response(omega, a)[0]), 0.0, linear_amplitude,
+                       xtol=1e-20, rtol=1e-15)
+    reference = system.monolithic_response(omega, amplitude)
+    assert amplitude < 0.95 * linear_amplitude          # the nonlinearity is not negligible
+
+    solution = _newton(problem, problem.linear_initialization(omega))
+    Q_full, _ = problem.compute_full_response(solution)
+    np.testing.assert_allclose(solution.amplitudes[0], amplitude, rtol=1e-9)
+    np.testing.assert_allclose(2.0 / SAMPLE_NUMBER * Q_full.coefficients[0, :, 0], reference,
+                               rtol=1e-9, atol=1e-12 * np.abs(reference).max())
+
+
+def test_linear_substructure_gives_trivial_amplitude_rows(first_harmonic):
+    system = _DuffingCoupled(alpha=0.0)
+    problem = FBSProblem_inc_rigid(system, system.provider(), None, rigid_pairs=[0, 1])
+    point = problem.linear_initialization(50.0)
+    residue = problem.compute_residue_RI(point)
+    assert np.abs(residue).max() < 1e-10 * np.abs(problem._get_Fadm(point)).max()
+
+    jacobian = problem.compute_jacobian_of_residue_RI(_random_extended_point(problem, omega=50.0))
+    np.testing.assert_allclose(jacobian[-1:, -1:], 0.5 * SAMPLE_NUMBER * np.eye(1), rtol=1e-12)
+
+
+def test_block_diagonal_frf_with_amplitudes(first_harmonic):
+    system = _DuffingCoupled()
+    composite = system.provider()
+    A = _CubicGroundFRF(system.M_A, system.C_A, system.K_A, system.alpha, control_dof=0)
+    B = _MatrixFRF(system.M_B, system.C_B, system.K_B)
+    assert composite.n_amplitudes == 1 and list(composite.control_dofs) == [0]
+    assert list(composite.reference_amplitudes) == [0.0]
+
+    out_dofs, in_dofs, omega, a = np.array([4, 0, 2]), np.array([1, 5, 0]), 55.0, np.array([1.5e-3])
+    Y = composite.compute_FRF(omega, [1], out_dofs, in_dofs, amplitudes=a)
+    np.testing.assert_allclose(Y[0, 1:, :][:, [0, 2]], A.compute_FRF(omega, a[0], [1], [0, 2], [1, 0])[0])
+    np.testing.assert_allclose(Y[0, 0, 1], B.compute_FRF(omega, [1], [1], [2])[0, 0, 0])
+    assert Y[0, 0, 0] == 0 and Y[0, 1, 1] == 0                # between A and B
+
+    dY = composite.compute_FRF_derivative(omega, [1], out_dofs, in_dofs, Y, amplitudes=a)
+    np.testing.assert_allclose(dY[0, 1:, :][:, [0, 2]],
+                               A.compute_FRF_derivative(omega, a[0], [1], [0, 2], [1, 0], None)[0])
+    dY_da = composite.compute_FRF_derivative_amplitude(omega, [1], out_dofs, in_dofs, a)
+    assert dY_da.shape == (1, 1, 3, 3)
+    np.testing.assert_allclose(dY_da[0, 0, 1:, :][:, [0, 2]],
+                               A.compute_FRF_derivative_amplitude(omega, a[0], [1], [0, 2], [1, 0])[0])
+    assert dY_da[0, 0, 0, 1] == 0                              # B block is independent of a
+
+    with pytest.raises(ValueError):
+        composite.compute_FRF(omega, [1], out_dofs, in_dofs)
+
+
+def test_amplitude_layer_invalid_configurations_are_rejected():
+    system = _DuffingCoupled()
+    HarmonicBalanceMethod.update_dependencies(np.array([1, 3]), SAMPLE_NUMBER)
+    with pytest.raises(ValueError):                   # amplitude-dependent admittances: first harmonic only
+        FBSProblem_inc_rigid(system, system.provider(), None, rigid_pairs=[0, 1])
+    with pytest.raises(ValueError):
+        system.provider().providers[0].compute_FRF(50.0, 1.0e-3, [1, 3], [0], [0])
+
+    HarmonicBalanceMethod.update_dependencies(np.array([1]), SAMPLE_NUMBER)
+    with pytest.raises(ValueError):                   # DLFT prediction would depend on a
+        FBSProblem_inc_rigid(system, system.provider(), DLFTContact(), rigid_pairs=[1])

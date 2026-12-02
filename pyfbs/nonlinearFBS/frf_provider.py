@@ -504,6 +504,46 @@ class ExperimentalFRF(FRFProvider):
                 - self.compute_FRF(omega - h, harmonics, out_dofs, in_dofs)) / (2 * h)
 
 
+class AmplitudeFRFProvider(ABC):
+    """
+    First-harmonic admittance Y^s(omega, a) of one amplitude-dependent
+    substructure, with a the physical first-harmonic amplitude at the control
+    DoF control_dof (a local output index). Used inside BlockDiagonalFRF.
+    Every method returns Y or a partial derivative restricted to the requested
+    out/in DoFs, shape (Nh, |out|, |in|), and accepts only harmonics = [1].
+    """
+    frf_type = "receptance"
+    reference_amplitude = 0.0      # small-amplitude limit, start value of the linear initialization
+
+    @property
+    @abstractmethod
+    def n_dofs(self) -> int:
+        """Number of DoFs of the substructure."""
+
+    @property
+    @abstractmethod
+    def control_dof(self) -> int:
+        """Local output index of the control DoF c."""
+
+    @abstractmethod
+    def compute_FRF(self, omega, amplitude, harmonics, out_dofs, in_dofs) -> array:
+        """Y(omega, a) at [out_dofs, in_dofs]."""
+
+    @abstractmethod
+    def compute_FRF_derivative(self, omega, amplitude, harmonics, out_dofs, in_dofs, Y_cache) -> array:
+        """dY/domega at fixed amplitude."""
+
+    @abstractmethod
+    def compute_FRF_derivative_amplitude(self, omega, amplitude, harmonics, out_dofs, in_dofs) -> array:
+        """dY/da at fixed omega."""
+
+    @staticmethod
+    def _check_first_harmonic(harmonics):
+        if list(np.atleast_1d(harmonics)) != [1]:
+            raise ValueError(f"Amplitude-dependent admittances exist for harmonics = [1] only, "
+                             f"got {list(np.atleast_1d(harmonics))}")
+
+
 class BlockDiagonalFRF(FRFProvider):
     """
     Uncoupled admittance of several substructures, each supplied by its own
@@ -529,6 +569,25 @@ class BlockDiagonalFRF(FRFProvider):
         self._out_offsets = np.concatenate(([0], np.cumsum(n_out)))   # (Ns + 1,)
         self._in_offsets = np.concatenate(([0], np.cumsum(n_in)))
         self.frf_type = "receptance"
+        # amplitude-dependent substructures: position in the amplitude vector a,
+        # in the order of the providers list, and their global control DoFs
+        self._amplitude_index = {}
+        control_dofs = []
+        for s, provider in enumerate(self.providers):
+            if isinstance(provider, AmplitudeFRFProvider):
+                self._amplitude_index[s] = len(control_dofs)
+                control_dofs.append(self._out_offsets[s] + provider.control_dof)
+        self.control_dofs = np.asarray(control_dofs, dtype=int)
+        self.n_amplitudes = len(control_dofs)
+
+    @property
+    def reference_amplitudes(self) -> array:
+        return np.array([self.providers[s].reference_amplitude for s in self._amplitude_index])
+
+    def _amplitude(self, amplitudes, s):
+        if amplitudes is None:
+            raise ValueError("BlockDiagonalFRF with amplitude-dependent substructures needs amplitudes")
+        return float(np.asarray(amplitudes)[self._amplitude_index[s]])
 
     @property
     def n_dofs(self) -> int:
@@ -543,32 +602,52 @@ class BlockDiagonalFRF(FRFProvider):
         return int(self._in_offsets[-1])
 
     def _blocks(self, out_dofs, in_dofs):
-        """Per substructure: positions within the requested out/in lists and
-        the corresponding local DoF indices of its provider."""
+        """Per substructure: its index, its provider, the positions within the
+        requested out/in lists and the corresponding local DoF indices."""
         out_dofs, in_dofs = np.atleast_1d(out_dofs), np.atleast_1d(in_dofs)
         for s, provider in enumerate(self.providers):
             out_mask = (out_dofs >= self._out_offsets[s]) & (out_dofs < self._out_offsets[s + 1])
             in_mask = (in_dofs >= self._in_offsets[s]) & (in_dofs < self._in_offsets[s + 1])
             if np.any(out_mask) and np.any(in_mask):
                 out_positions, in_positions = np.flatnonzero(out_mask), np.flatnonzero(in_mask)
-                yield (provider, out_positions, in_positions,
+                yield (s, provider, out_positions, in_positions,
                        out_dofs[out_mask] - self._out_offsets[s],
                        in_dofs[in_mask] - self._in_offsets[s])
 
-    def compute_FRF(self, omega: float, harmonics, out_dofs, in_dofs) -> array:
+    def compute_FRF(self, omega: float, harmonics, out_dofs, in_dofs, amplitudes=None) -> array:
         result = np.zeros((len(harmonics), np.size(out_dofs), np.size(in_dofs)), dtype=complex)
-        for provider, out_positions, in_positions, local_out, local_in in self._blocks(out_dofs, in_dofs):
-            result[:, out_positions[:, None], in_positions[None, :]] = provider.compute_FRF(
-                omega, harmonics, local_out, local_in)
+        for s, provider, out_positions, in_positions, local_out, local_in in self._blocks(out_dofs, in_dofs):
+            if s in self._amplitude_index:
+                block = provider.compute_FRF(omega, self._amplitude(amplitudes, s), harmonics, local_out, local_in)
+            else:
+                block = provider.compute_FRF(omega, harmonics, local_out, local_in)
+            result[:, out_positions[:, None], in_positions[None, :]] = block
         return result                                # (Nh, |out|, |in|)
 
     def compute_FRF_derivative(self, omega: float, harmonics, out_dofs, in_dofs,
-                               Y_cache: array) -> array:
+                               Y_cache: array, amplitudes=None) -> array:
+        """dY/domega; amplitude-dependent blocks at fixed amplitude."""
         result = np.zeros((len(harmonics), np.size(out_dofs), np.size(in_dofs)), dtype=complex)
-        for provider, out_positions, in_positions, local_out, local_in in self._blocks(out_dofs, in_dofs):
+        for s, provider, out_positions, in_positions, local_out, local_in in self._blocks(out_dofs, in_dofs):
             block_cache = None if Y_cache is None else Y_cache[:, out_positions[:, None], in_positions[None, :]]
-            result[:, out_positions[:, None], in_positions[None, :]] = provider.compute_FRF_derivative(
-                omega, harmonics, local_out, local_in, block_cache)
+            if s in self._amplitude_index:
+                block = provider.compute_FRF_derivative(omega, self._amplitude(amplitudes, s), harmonics,
+                                                        local_out, local_in, block_cache)
+            else:
+                block = provider.compute_FRF_derivative(omega, harmonics, local_out, local_in, block_cache)
+            result[:, out_positions[:, None], in_positions[None, :]] = block
         return result                                # (Nh, |out|, |in|)
+
+    def compute_FRF_derivative_amplitude(self, omega: float, harmonics, out_dofs, in_dofs, amplitudes) -> array:
+        """dY/da^s at fixed omega for every amplitude, (N_a, Nh, |out|, |in|);
+        entry s is nonzero only in the block of substructure s."""
+        result = np.zeros((self.n_amplitudes, len(harmonics), np.size(out_dofs), np.size(in_dofs)),
+                          dtype=complex)
+        for s, provider, out_positions, in_positions, local_out, local_in in self._blocks(out_dofs, in_dofs):
+            if s in self._amplitude_index:
+                result[self._amplitude_index[s]][:, out_positions[:, None], in_positions[None, :]] = \
+                    provider.compute_FRF_derivative_amplitude(
+                        omega, self._amplitude(amplitudes, s), harmonics, local_out, local_in)
+        return result
 
 

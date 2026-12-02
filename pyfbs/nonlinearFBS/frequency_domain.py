@@ -254,6 +254,7 @@ class ExtendedOmegaPoint(FourierOmegaPoint):
         super().__init__(fourier, omega)
         self.lambda_rig: Fourier = lambda_rig
         self.amplitudes = np.asarray(amplitudes, dtype=float).reshape(-1)
+        self.dY_da_cache = None      # dY/da^s for every amplitude, (N_a, Nh, n_out, n_in)
 
     @staticmethod
     def zero_amplitude(n_J: int, n_rig: int, n_a: int, omega: float):

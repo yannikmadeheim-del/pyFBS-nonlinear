@@ -5,7 +5,7 @@ from numpy.linalg import norm
 from .frequency_domain import (Fourier, Fourier_Real, FourierOmegaPoint, ExtendedOmegaPoint,
                                block_diag_stack_to_RI)
 from .frf_provider import FRFProvider
-from .nonlinear_method import NonlinearMethod
+from .nonlinear_method import NonlinearMethod, DLFTContact, DLFTContactAFT
 from .finite_difference import FiniteDifferenceJacobian
 
 
@@ -251,6 +251,13 @@ class FBSProblem_inc_rigid:
     The interface method computes Lambda^J on the compliant pairs only
     (_CompliantPairView); its joint law is defined on the n_J compliant pairs.
     Without compliant pairs, method may be None (rigid coupling, LM-FBS).
+
+    Amplitude-dependent substructures (provider with n_amplitudes > 0, e.g. a
+    BlockDiagonalFRF with an AmplitudeFRFProvider): the physical amplitudes a^s
+    at the control DoFs are additional unknowns, each with the amplitude
+    equation (N_t/2) a^s - |Q^s_c,1| = 0 (scaled by N_t/2, so that all rows
+    are Fourier-coefficient sized). First harmonic only; DLFT is not allowed,
+    because its prediction contains the admittance and would depend on a.
     """
 
     def __init__(self, fbs, frf_provider: FRFProvider, method: NonlinearMethod = None, rigid_pairs=()):
@@ -277,10 +284,16 @@ class FBSProblem_inc_rigid:
                 or np.any(self.rigid_pairs >= self.n_int)):
             raise ValueError(f"rigid_pairs must be distinct row indices of B_coupling in [0, {self.n_int})")
         self.compliant_pairs = np.setdiff1d(np.arange(self.n_int), self.rigid_pairs)
-        self.n_J, self.n_rig, self.n_a = len(self.compliant_pairs), len(self.rigid_pairs), 0
+        self.n_J, self.n_rig = len(self.compliant_pairs), len(self.rigid_pairs)
+        self.n_a = int(getattr(frf_provider, "n_amplitudes", 0))
 
         if self.n_J > 0 and method is None:
             raise ValueError("Compliant pairs need an interface method")
+        if self.n_a > 0 and list(Fourier.harmonics) != [1]:
+            raise ValueError("Amplitude-dependent substructures require harmonics = [1], "
+                             f"got {list(Fourier.harmonics)}")
+        if self.n_a > 0 and isinstance(method, (DLFTContact, DLFTContactAFT)):
+            raise ValueError("DLFT cannot be combined with amplitude-dependent substructures")
 
         B_c_full = fbs.B_coupling
         B_e_full = getattr(fbs, "B_coupling_f", B_c_full)
@@ -300,7 +313,10 @@ class FBSProblem_inc_rigid:
         assert B_e_full.shape[1] == d_in, (
             f"B_coupling_f has {B_e_full.shape[1]} columns but the provider exposes {d_in} input DOFs")
 
-        self.out_dofs = np.nonzero(np.any(B_c_full != 0.0, axis=0))[0]
+        # outputs: the interface rows and the control DoFs of the amplitude-dependent substructures
+        control_dofs = np.asarray(getattr(frf_provider, "control_dofs", []), dtype=int)
+        self.out_dofs = np.union1d(np.nonzero(np.any(B_c_full != 0.0, axis=0))[0], control_dofs)
+        self.control_rows = np.searchsorted(self.out_dofs, control_dofs)   # rows of Q_c within out_dofs
         idof_f = np.nonzero(np.any(B_e_full != 0.0, axis=0))[0]
         xdof = np.nonzero(np.any(F_ext_full[:, :, 0] != 0.0, axis=0))[0]
         self.in_dofs = np.union1d(idof_f, xdof)
@@ -315,17 +331,31 @@ class FBSProblem_inc_rigid:
 
     # --- frequency-domain operators, cached on the point ---
 
+    def _amplitude_arguments(self, x):
+        """Keyword arguments of the provider queries: the amplitudes, if any."""
+        return {"amplitudes": x.amplitudes} if self.n_a > 0 else {}
+
     def _get_FRF(self, x):
         if x.Y_cache is None:
             x.Y_cache = self.frf_provider.compute_FRF(
-                x.omega, Fourier.harmonics, self.out_dofs, self.in_dofs)          # (Nh, n_out, n_in)
+                x.omega, Fourier.harmonics, self.out_dofs, self.in_dofs,
+                **self._amplitude_arguments(x))                                   # (Nh, n_out, n_in)
         return x.Y_cache
 
     def _get_dY(self, x):
+        """dY/domega, at fixed amplitudes."""
         if x.dY_cache is None:
             x.dY_cache = self.frf_provider.compute_FRF_derivative(
-                x.omega, Fourier.harmonics, self.out_dofs, self.in_dofs, self._get_FRF(x))
+                x.omega, Fourier.harmonics, self.out_dofs, self.in_dofs, self._get_FRF(x),
+                **self._amplitude_arguments(x))
         return x.dY_cache
+
+    def _get_dY_da(self, x):
+        """dY/da^s at fixed omega for every amplitude, (N_a, Nh, n_out, n_in)."""
+        if x.dY_da_cache is None:
+            x.dY_da_cache = self.frf_provider.compute_FRF_derivative_amplitude(
+                x.omega, Fourier.harmonics, self.out_dofs, self.in_dofs, x.amplitudes)
+        return x.dY_da_cache
 
     def _get_BY(self, x):
         if x.BY_cache is None:
@@ -362,13 +392,35 @@ class FBSProblem_inc_rigid:
         Lambda[:, self.rigid_pairs] = x.lambda_rig.coefficients
         return Lambda
 
+    def _get_load(self, x):
+        """Total first-harmonic load on the substructures, F^ext - B^T Lambda, (Nh, n_in, 1)."""
+        return self.F_ext - self.B_f.T @ self._get_Lambda(x)
+
+    def _get_control_response(self, x):
+        """Response at the control DoFs, Q^s_c,1, complex, (N_a,)."""
+        return (self._get_FRF(x) @ self._get_load(x))[0, self.control_rows, 0]
+
+    @staticmethod
+    def _unit_phasor(Q):
+        """Q/|Q|, set to 0 where Q = 0 (zero response at the control DoF)."""
+        magnitude = np.abs(Q)
+        phasor = np.zeros_like(Q)
+        nonzero = magnitude > 0
+        phasor[nonzero] = Q[nonzero] / magnitude[nonzero]
+        return phasor
+
     # --- residual and Jacobian ---
 
     def compute_residue_RI(self, x: ExtendedOmegaPoint) -> np.ndarray:
         G = self._get_Y_int(x) @ self._get_Lambda(x) - self._get_Fadm(x)         # (Nh, n_int, 1)
         R_J = x.fourier.coefficients + G[:, self.compliant_pairs]
         R_rig = G[:, self.rigid_pairs]
-        return np.concatenate((Fourier.coefficients_to_RI(R_J), Fourier.coefficients_to_RI(R_rig)))
+        parts = [Fourier.coefficients_to_RI(R_J), Fourier.coefficients_to_RI(R_rig)]
+        if self.n_a > 0:
+            amplitude_rows = (0.5 * Fourier.number_of_time_samples * x.amplitudes
+                              - np.abs(self._get_control_response(x)))
+            parts.append(amplitude_rows.reshape(-1, 1))
+        return np.concatenate(parts)
 
     def compute_jacobian_of_residue_RI(self, x: ExtendedOmegaPoint) -> np.ndarray:
         J, rig = self.compliant_pairs, self.rigid_pairs
@@ -384,8 +436,37 @@ class FBSProblem_inc_rigid:
         J_Fadm = self.method.compute_J_int_wrt_Fadm_RI(x, self.ode) if self.n_J > 0 else None
         dLambda_J_dLambda_rig = (np.zeros((2 * Nh * self.n_J, 2 * Nh * self.n_rig)) if J_Fadm is None
                                  else -J_Fadm @ Y_Jrig)
-        return np.block([[eye(2 * Nh * self.n_J) + Y_JJ @ J_nl, Y_Jrig + Y_JJ @ dLambda_J_dLambda_rig],
-                         [Y_rigJ @ J_nl, Y_rigrig + Y_rigJ @ dLambda_J_dLambda_rig]])
+        interface_block = np.block([[eye(2 * Nh * self.n_J) + Y_JJ @ J_nl, Y_Jrig + Y_JJ @ dLambda_J_dLambda_rig],
+                                    [Y_rigJ @ J_nl, Y_rigrig + Y_rigJ @ dLambda_J_dLambda_rig]])
+        if self.n_a == 0:
+            return interface_block
+
+        load = self._get_load(x)                                                  # (1, n_in, 1)
+        dY_da = self._get_dY_da(x)                                                # (N_a, 1, n_out, n_in)
+        # amplitude columns of R^J, R^rig: dG/da^s = -B dY/da^s (F^ext - B^T Lambda)
+        dG_da = -(self.B @ dY_da @ load)                                          # (N_a, 1, n_int, 1)
+        amplitude_columns = np.hstack([
+            np.concatenate((Fourier.coefficients_to_RI(dG_da[s][:, J]),
+                            Fourier.coefficients_to_RI(dG_da[s][:, rig])))
+            for s in range(self.n_a)])
+
+        # amplitude rows: d(-|Q_c|) = -(Re u Re dQ_c + Im u Im dQ_c), u = Q_c/|Q_c|
+        phasor = self._unit_phasor(self._get_control_response(x))                 # (N_a,)
+        SY = self._get_FRF(x)[:, self.control_rows, :]                            # (1, N_a, n_in)
+        dQc_dLambda_J = block_diag_stack_to_RI(-SY @ self.B_f[J].T)               # Q_c is linear in Lambda
+        dQc_dLambda_rig = block_diag_stack_to_RI(-SY @ self.B_f[rig].T)
+
+        def magnitude_rows(dQc_RI):
+            return -(phasor.real[:, None] * dQc_RI[:self.n_a] + phasor.imag[:, None] * dQc_RI[self.n_a:])
+
+        rows_QJ = magnitude_rows(dQc_dLambda_J @ J_nl)
+        rows_rig = magnitude_rows(dQc_dLambda_rig + dQc_dLambda_J @ dLambda_J_dLambda_rig)
+        # dQ^s_c/da^s': only s' = s is nonzero (block-diagonal dY/da); entry [s', s]
+        dQc_da = (dY_da[:, :, self.control_rows, :] @ load)[:, 0, :, 0]
+        rows_a = (0.5 * Fourier.number_of_time_samples * eye(self.n_a)
+                  - (phasor.conj()[:, None] * dQc_da.T).real)
+        return np.block([[interface_block, amplitude_columns],
+                         [rows_QJ, rows_rig, rows_a]])
 
     def compute_derivative_wrt_omega_RI(self, x: ExtendedOmegaPoint) -> np.ndarray:
         Nh = Fourier.number_of_harmonics
@@ -399,8 +480,14 @@ class FBSProblem_inc_rigid:
                 Nh, self.n_J, 1)
         dG = (self.B @ self._get_dY(x) @ (self.B_f.T @ Lambda - self.F_ext)
               + self._get_Y_int(x) @ dLambda)
-        return np.concatenate((Fourier.coefficients_to_RI(dG[:, self.compliant_pairs]),
-                               Fourier.coefficients_to_RI(dG[:, self.rigid_pairs])))
+        parts = [Fourier.coefficients_to_RI(dG[:, self.compliant_pairs]),
+                 Fourier.coefficients_to_RI(dG[:, self.rigid_pairs])]
+        if self.n_a > 0:
+            phasor = self._unit_phasor(self._get_control_response(x))
+            dQc_dw = (self._get_dY(x)[:, self.control_rows, :] @ (self.F_ext - self.B_f.T @ Lambda)
+                      - self._get_FRF(x)[:, self.control_rows, :] @ self.B_f.T @ dLambda)[0, :, 0]
+            parts.append(-(phasor.conj() * dQc_dw).real.reshape(-1, 1))
+        return np.concatenate(parts)
 
     # --- continuation support ---
 
@@ -422,13 +509,18 @@ class FBSProblem_inc_rigid:
         scale = np.empty(self.real_dimension + 1)
         scale[:end_J] = block_scale(point.fourier, reference.fourier)
         scale[end_J:end_rig] = block_scale(point.lambda_rig, reference.lambda_rig)
+        scale[end_rig:end_rig + self.n_a] = block_scale(point.amplitudes, reference.amplitudes)
         scale[-1] = frequency_scale
         return scale
 
-    def linear_initialization(self, omega, joint_stiffness=None, joint_damping=None):
+    def linear_initialization(self, omega, joint_stiffness=None, joint_damping=None, amplitudes=None):
         """Starting point for a linearized joint law Lambda^J_n = (K + i n omega C) Q^rel,J_n.
         The residual is then linear and is solved harmonic by harmonic.
-        K and C may be diagonal vectors or (n_J, n_J) matrices."""
+        K and C may be diagonal vectors or (n_J, n_J) matrices.
+
+        Amplitude-dependent substructures: the admittance is evaluated at the
+        start amplitudes (default: the providers' reference_amplitudes); the
+        returned amplitudes are (2/N_t) |Q_c| of that linear solution."""
         def matrix(values):
             if values is None:
                 return np.zeros((self.n_J, self.n_J))
@@ -440,7 +532,13 @@ class FBSProblem_inc_rigid:
             return result
 
         J, rig = self.compliant_pairs, self.rigid_pairs
-        point = self.zero_initialization(float(omega))
+        if self.n_a == 0:
+            start_amplitudes = np.zeros(0)
+        else:
+            start_amplitudes = np.asarray(self.frf_provider.reference_amplitudes if amplitudes is None
+                                          else amplitudes, dtype=float).reshape(-1)
+        point = ExtendedOmegaPoint(Fourier.zeros(self.n_J), Fourier.zeros(self.n_rig),
+                                   start_amplitudes, float(omega))
         impedance = (matrix(joint_stiffness)
                      + 1j * np.asarray(Fourier.harmonics)[:, None, None] * omega * matrix(joint_damping))
         top = np.concatenate((eye(self.n_J) + self._get_Y_int_block(point, J, J) @ impedance,
@@ -450,8 +548,17 @@ class FBSProblem_inc_rigid:
         F_adm = self._get_Fadm(point)
         solution = np.linalg.solve(np.concatenate((top, bottom), axis=1),
                                    np.concatenate((F_adm[:, J], F_adm[:, rig]), axis=1))
-        return ExtendedOmegaPoint(Fourier(solution[:, :self.n_J]), Fourier(solution[:, self.n_J:]),
-                                  np.zeros(self.n_a), float(omega))
+        Q_J, Lambda_rig = solution[:, :self.n_J], solution[:, self.n_J:]
+
+        amplitudes = start_amplitudes
+        if self.n_a > 0:
+            # Q_c of the linear solution, with the linearized multipliers
+            Lambda = np.zeros((Fourier.number_of_harmonics, self.n_int, 1), dtype=complex)
+            Lambda[:, J] = impedance @ Q_J
+            Lambda[:, rig] = Lambda_rig
+            Q_c = (self._get_FRF(point) @ (self.F_ext - self.B_f.T @ Lambda))[0, self.control_rows, 0]
+            amplitudes = 2.0 / Fourier.number_of_time_samples * np.abs(Q_c)
+        return ExtendedOmegaPoint(Fourier(Q_J), Fourier(Lambda_rig), amplitudes, float(omega))
 
     # --- post-processing ---
 
@@ -466,6 +573,7 @@ class FBSProblem_inc_rigid:
         at a converged point: (Fourier (Nh, d_total, 1), Fourier (Nh, n_int, 1))."""
         x = point.at_omega(point.omega)                                           # fresh caches
         Lambda = self._get_Lambda(x)
-        Y_full = self.frf_provider.compute_FRF(x.omega, Fourier.harmonics, self.all_dofs, self.in_dofs)
+        Y_full = self.frf_provider.compute_FRF(x.omega, Fourier.harmonics, self.all_dofs, self.in_dofs,
+                                               **self._amplitude_arguments(x))
         return Fourier(Y_full @ (self.F_ext - self.B_f.T @ Lambda)), Fourier(Lambda)
 

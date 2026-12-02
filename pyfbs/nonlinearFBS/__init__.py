@@ -26,6 +26,7 @@ from .frf_provider import (
     ExperimentalFRF,
     ModalVPFRF,
     BlockDiagonalFRF,
+    AmplitudeFRFProvider,
 )
 
 from .nonlinear_method import (
@@ -89,7 +90,7 @@ __all__ = [
     "FBSSetup", "FBS_System", "FBS_SystemComplexStiffness", "FBS_SystemComplexStiffnessExperimental",
     "Fourier", "Fourier_Real", "FourierOmegaPoint", "ExtendedOmegaPoint",
     "JacobianFourier", "JacobianFourier_Real", "block_diag_stack_to_RI",
-    "FRFProvider", "NumericalFRF", "ExperimentalFRF", "ModalVPFRF", "BlockDiagonalFRF",
+    "FRFProvider", "NumericalFRF", "ExperimentalFRF", "ModalVPFRF", "BlockDiagonalFRF", "AmplitudeFRFProvider",
     "NonlinearMethod", "AFT", "DLFTContact", "DLFTContactAFT", "ComplexStiffness", "CombinedJointLaw",
     "FBSProblem", "FBSProblem_inc_rigid",
     "NewtonRaphson", "NewtonKrylov", "CorrectorParameterization",
