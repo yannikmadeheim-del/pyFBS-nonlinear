@@ -70,6 +70,11 @@ class NonlinearMethod(ABC):
     def compute_dF_int_domega_RI(self, x: FourierOmegaPoint, ode) -> np.ndarray:
         """RI omega-derivative of F_int, shape (2*Nh*d, 1), real."""
 
+    def compute_J_int_wrt_Fadm_RI(self, x: FourierOmegaPoint, ode):
+        """RI Jacobian dF_int/dF_adm with respect to the free relative excitation
+        response, shape (2*Nh*d, 2*Nh*d), real; None if F_int does not depend on F_adm."""
+        return None
+
 
 class AFT(NonlinearMethod):
     """Alternating Frequency-Time (AFT) scheme."""
@@ -206,7 +211,7 @@ class DLFTContact(NonlinearMethod):
         BdY = problem.B @ problem._get_dY(x)             # B dY/dω, (Nh, n_int, d_total)
         # rhs = B dY/dω (F_ext - B^T z_r): how the predicted multiplier's source
         # term shifts with ω at frozen x_r
-        rhs = BdY @ (problem.F_ext - problem.B_f.T @ self._get_Zr_rhs(x))
+        rhs = BdY @ (problem._get_Fext(x) - problem.B_f.T @ self._get_Zr_rhs(x))
         dlambda_pred = np.linalg.solve(self._get_Yr(x), rhs)   # dλ_p/dω, (Nh, n_int, 1)
         dlambda_pred_fourier = Fourier(dlambda_pred)
         Fourier_Real.compute_time_series(dlambda_pred_fourier)
@@ -214,6 +219,16 @@ class DLFTContact(NonlinearMethod):
         dlambda_corr   = Fourier_Real.new_from_time_series(dlambda_t_corr)
         dlambda_v      = dlambda_corr.coefficients.reshape(-1, 1)
         return np.concatenate((dlambda_v.real, dlambda_v.imag))
+
+    def compute_J_int_wrt_Fadm_RI(self, x: FourierOmegaPoint, ode) -> np.ndarray:
+        """dF/dF_adm = DFT[mask] Z_r: F_adm enters the prediction through
+        z_r = Z_r (F_adm - x_r), with the opposite sign of x_r."""
+        self._get_lambda_corrected(x)                    # populates x.contact_mask
+        n_int = self._problem.d_int
+        J_mask = JacobianFourier_Real.new_from_time_series(x.contact_mask * eye(n_int))
+        Nh = Fourier.number_of_harmonics
+        Zr = np.linalg.solve(self._get_Yr(x), np.broadcast_to(eye(n_int), (Nh, n_int, n_int)))
+        return _to_RI(J_mask) @ block_diag_stack_to_RI(Zr)
 
 
 class DLFTContactAFT(NonlinearMethod):
@@ -420,7 +435,7 @@ class DLFTContactAFT(NonlinearMethod):
         BdY = problem.B @ problem._get_dY(x)                    # (Nh, n_int, n_in)
         dlambda_pred = np.linalg.solve(
             problem._get_Yr(x),
-            BdY @ (problem.F_ext - problem.B_f.T @ self._get_Zr_rhs(x)))
+            BdY @ (problem._get_Fext(x) - problem.B_f.T @ self._get_Zr_rhs(x)))
         # dF^N/dω = H L^N [ that - dF^nl,A/dω ]: f^nl,A sits inside the normal
         # prediction, so it differentiates along with it
         dF_N = _to_RI(self._get_H(x, ode)) @ (
@@ -432,6 +447,17 @@ class DLFTContactAFT(NonlinearMethod):
                 + _to_RI(self._get_P(x, ode)) @ dF_N)
 
         return self.LN_RI.T @ dF_N + self.LF_RI.T @ dF_F + dF_A
+
+    def compute_J_int_wrt_Fadm_RI(self, x: FourierOmegaPoint, ode) -> np.ndarray:
+        """dF_int/dF_adm: F_adm enters the normal prediction through z_r and,
+        through the normal force, the friction force; f^nl,A does not depend on it.
+            dF^N/dF_adm = H L^N Z_r,   dF^F/dF_adm = P dF^N/dF_adm"""
+        Nh, n_int = Fourier.number_of_harmonics, self._problem.d_int
+        Zr = np.linalg.solve(self._problem._get_Yr(x),
+                             np.broadcast_to(eye(n_int), (Nh, n_int, n_int)))
+        J_N = _to_RI(self._get_H(x, ode)) @ block_diag_stack_to_RI(self.L_N @ Zr)
+        J_F = _to_RI(self._get_P(x, ode)) @ J_N
+        return self.LN_RI.T @ J_N + self.LF_RI.T @ J_F
 
 
 class ComplexStiffness(NonlinearMethod):

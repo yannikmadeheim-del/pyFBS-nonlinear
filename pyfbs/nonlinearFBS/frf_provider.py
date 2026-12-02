@@ -504,3 +504,71 @@ class ExperimentalFRF(FRFProvider):
                 - self.compute_FRF(omega - h, harmonics, out_dofs, in_dofs)) / (2 * h)
 
 
+class BlockDiagonalFRF(FRFProvider):
+    """
+    Uncoupled admittance of several substructures, each supplied by its own
+    provider, as the block-diagonal Y = blkdiag(Y^1, ..., Y^Ns).
+
+    Substructure s owns a contiguous range of output DoFs and of input DoFs,
+    in the order of the providers list; the ranges must follow the column
+    order of the FBS Boolean matrices. Output and input ranges are kept
+    separately, so rectangular (non-collocated) providers are allowed.
+    Entries between different substructures are zero.
+    """
+
+    def __init__(self, providers):
+        self.providers = list(providers)
+        if not self.providers:
+            raise ValueError("BlockDiagonalFRF needs at least one provider")
+        for provider in self.providers:
+            frf_type = getattr(provider, "frf_type", "receptance")
+            if frf_type != "receptance":
+                raise ValueError(f"All providers must synthesize receptance, got '{frf_type}'")
+        n_out = [getattr(provider, "n_dofs_out", provider.n_dofs) for provider in self.providers]
+        n_in = [getattr(provider, "n_dofs_in", provider.n_dofs) for provider in self.providers]
+        self._out_offsets = np.concatenate(([0], np.cumsum(n_out)))   # (Ns + 1,)
+        self._in_offsets = np.concatenate(([0], np.cumsum(n_in)))
+        self.frf_type = "receptance"
+
+    @property
+    def n_dofs(self) -> int:
+        return int(self._out_offsets[-1])            # alias of n_dofs_out
+
+    @property
+    def n_dofs_out(self) -> int:
+        return int(self._out_offsets[-1])
+
+    @property
+    def n_dofs_in(self) -> int:
+        return int(self._in_offsets[-1])
+
+    def _blocks(self, out_dofs, in_dofs):
+        """Per substructure: positions within the requested out/in lists and
+        the corresponding local DoF indices of its provider."""
+        out_dofs, in_dofs = np.atleast_1d(out_dofs), np.atleast_1d(in_dofs)
+        for s, provider in enumerate(self.providers):
+            out_mask = (out_dofs >= self._out_offsets[s]) & (out_dofs < self._out_offsets[s + 1])
+            in_mask = (in_dofs >= self._in_offsets[s]) & (in_dofs < self._in_offsets[s + 1])
+            if np.any(out_mask) and np.any(in_mask):
+                out_positions, in_positions = np.flatnonzero(out_mask), np.flatnonzero(in_mask)
+                yield (provider, out_positions, in_positions,
+                       out_dofs[out_mask] - self._out_offsets[s],
+                       in_dofs[in_mask] - self._in_offsets[s])
+
+    def compute_FRF(self, omega: float, harmonics, out_dofs, in_dofs) -> array:
+        result = np.zeros((len(harmonics), np.size(out_dofs), np.size(in_dofs)), dtype=complex)
+        for provider, out_positions, in_positions, local_out, local_in in self._blocks(out_dofs, in_dofs):
+            result[:, out_positions[:, None], in_positions[None, :]] = provider.compute_FRF(
+                omega, harmonics, local_out, local_in)
+        return result                                # (Nh, |out|, |in|)
+
+    def compute_FRF_derivative(self, omega: float, harmonics, out_dofs, in_dofs,
+                               Y_cache: array) -> array:
+        result = np.zeros((len(harmonics), np.size(out_dofs), np.size(in_dofs)), dtype=complex)
+        for provider, out_positions, in_positions, local_out, local_in in self._blocks(out_dofs, in_dofs):
+            block_cache = None if Y_cache is None else Y_cache[:, out_positions[:, None], in_positions[None, :]]
+            result[:, out_positions[:, None], in_positions[None, :]] = provider.compute_FRF_derivative(
+                omega, harmonics, local_out, local_in, block_cache)
+        return result                                # (Nh, |out|, |in|)
+
+

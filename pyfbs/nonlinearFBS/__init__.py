@@ -14,6 +14,7 @@ from .frequency_domain import (
     Fourier,
     Fourier_Real,
     FourierOmegaPoint,
+    ExtendedOmegaPoint,
     JacobianFourier,
     JacobianFourier_Real,
     block_diag_stack_to_RI,
@@ -24,6 +25,7 @@ from .frf_provider import (
     NumericalFRF,
     ExperimentalFRF,
     ModalVPFRF,
+    BlockDiagonalFRF,
 )
 
 from .nonlinear_method import (
@@ -34,7 +36,7 @@ from .nonlinear_method import (
     ComplexStiffness,
 )
 
-from .hbm_problems import FBSProblem
+from .hbm_problems import FBSProblem, FBSProblem_inc_rigid
 
 from .numerical_continuation.corrector_step import (
     NewtonRaphson,
@@ -84,11 +86,11 @@ from .JFNK import (
 
 __all__ = [
     "FBSSetup", "FBS_System", "FBS_SystemComplexStiffness", "FBS_SystemComplexStiffnessExperimental",
-    "Fourier", "Fourier_Real", "FourierOmegaPoint",
+    "Fourier", "Fourier_Real", "FourierOmegaPoint", "ExtendedOmegaPoint",
     "JacobianFourier", "JacobianFourier_Real", "block_diag_stack_to_RI",
-    "FRFProvider", "NumericalFRF", "ExperimentalFRF", "ModalVPFRF",
+    "FRFProvider", "NumericalFRF", "ExperimentalFRF", "ModalVPFRF", "BlockDiagonalFRF",
     "NonlinearMethod", "AFT", "DLFTContact", "DLFTContactAFT", "ComplexStiffness",
-    "FBSProblem",
+    "FBSProblem", "FBSProblem_inc_rigid",
     "NewtonRaphson", "NewtonKrylov", "CorrectorParameterization",
     "OrthogonalParameterization", "ArcLengthParameterization",
     "Predictor", "TangentPredictorRobust", "TangentPredictorOne",

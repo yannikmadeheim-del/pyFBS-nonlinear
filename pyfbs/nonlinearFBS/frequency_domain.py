@@ -212,6 +212,10 @@ class FourierOmegaPoint(object):
         point.BYBT_RI_cache = self.BYBT_RI_cache
         return point
 
+    def at_omega(self, omega: float):
+        """The same coefficients at another angular frequency, without caches."""
+        return FourierOmegaPoint(self.fourier, float(omega))
+
     def adimensional_time_derivative_RI(self) -> array:
         adimensional_time_derivative = self.fourier.get_adimensional_time_derivative()
         R = vstack(adimensional_time_derivative.real)
@@ -231,6 +235,77 @@ class FourierOmegaPoint(object):
             Fourier_Real.compute_time_series(qdot_fourier)
             self.time_series_derivative = qdot_fourier.time_series
         return self.time_series_derivative
+
+
+class ExtendedOmegaPoint(FourierOmegaPoint):
+    """Continuation point of FBSProblem_inc_rigid.
+
+    fourier:    relative displacement of the compliant pairs, (Nh, n_J, 1)
+    lambda_rig: Lagrange multipliers of the rigid pairs, (Nh, n_rig, 1)
+    amplitudes: physical amplitudes of the amplitude-dependent substructures, (N_a,)
+    omega:      angular frequency [rad/s]
+
+    Real vector layout [Re Q^J; Im Q^J; Re Lambda^rig; Im Lambda^rig; a; omega].
+    The interface methods read only fourier and omega, so for them this is an
+    ordinary FourierOmegaPoint, and their caches are stored on it as usual.
+    """
+    def __init__(self, fourier: Fourier, lambda_rig: Fourier, amplitudes, omega: float):
+        super().__init__(fourier, omega)
+        self.lambda_rig: Fourier = lambda_rig
+        self.amplitudes = np.asarray(amplitudes, dtype=float).reshape(-1)
+
+    @staticmethod
+    def zero_amplitude(n_J: int, n_rig: int, n_a: int, omega: float):
+        return ExtendedOmegaPoint(Fourier.zeros(n_J), Fourier.zeros(n_rig), zeros(n_a), omega)
+
+    def __array__(self):
+        if self.RI is None:
+            self.RI = vstack((self.fourier.__array__(), self.lambda_rig.__array__(),
+                              self.amplitudes.reshape(-1, 1), [[self.omega]]))
+        return self.RI
+
+    def from_vector(self, vector: array):
+        """A point with this point's block sizes from a real vector, with or
+        without the trailing omega entry (omega = 0 if it is missing)."""
+        Nh = Fourier.number_of_harmonics
+        end_J = 2 * Nh * self.fourier.coefficients.shape[1]
+        end_rig = end_J + 2 * Nh * self.lambda_rig.coefficients.shape[1]
+        end_a = end_rig + len(self.amplitudes)
+        omega = vector[end_a, 0] if len(vector) > end_a else 0.0
+        return ExtendedOmegaPoint(Fourier.new_from_RI(vector[:end_J]),
+                                  Fourier.new_from_RI(vector[end_J:end_rig]),
+                                  vector[end_rig:end_a, 0], omega)
+
+    def __add__(self, other):
+        if isinstance(other, np.ndarray):
+            other = self.from_vector(other)
+        return ExtendedOmegaPoint(self.fourier + other.fourier, self.lambda_rig + other.lambda_rig,
+                                  self.amplitudes + other.amplitudes, self.omega + other.omega)
+
+    def __sub__(self, other):
+        if isinstance(other, np.ndarray):
+            other = self.from_vector(other)
+        return ExtendedOmegaPoint(self.fourier - other.fourier, self.lambda_rig - other.lambda_rig,
+                                  self.amplitudes - other.amplitudes, self.omega - other.omega)
+
+    def __mul__(self, other: float):
+        return ExtendedOmegaPoint(self.fourier * other, self.lambda_rig * other,
+                                  self.amplitudes * other, self.omega * other)
+
+    def at_omega(self, omega: float):
+        return ExtendedOmegaPoint(self.fourier, self.lambda_rig, self.amplitudes, float(omega))
+
+    def with_coefficients(self, fourier: Fourier):
+        raise NotImplementedError("Finite-difference Jacobians are not supported for ExtendedOmegaPoint")
+
+    def adimensional_time_derivative_RI(self) -> array:
+        """Phase-shift direction for autonomous systems: the harmonic blocks
+        rotate, amplitudes and omega do not change."""
+        derivative_J = self.fourier.get_adimensional_time_derivative()
+        derivative_rig = self.lambda_rig.get_adimensional_time_derivative()
+        return vstack((Fourier.coefficients_to_RI(derivative_J), Fourier.coefficients_to_RI(derivative_rig),
+                       zeros((len(self.amplitudes), 1)), [[0.0]]))
+
 
 class JacobianFourier(object):
     """Real 2x2-block form of the AFT force Jacobian

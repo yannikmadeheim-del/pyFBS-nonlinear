@@ -15,6 +15,7 @@ class SolutionSet(object):
 	the continuation step length that produced each point."""
 	def __init__(self, solution: FourierOmegaPoint = None, iterations: int = 0, step_length: float = 0.0):
 		self.fourier, self.omega, self.iterations, self.step_length = [], [], [], []
+		self.lambda_rig, self.amplitudes = [], []   # per point; None for a plain FourierOmegaPoint
 		self.krylov_iterations = []   # per point; None for a corrector without Krylov solver
 		if solution is not None:
 			self.append(solution, iterations, step_length)
@@ -22,6 +23,8 @@ class SolutionSet(object):
 	def append(self, solution: FourierOmegaPoint, iterations: int, step_length: float,
 			   krylov_iterations: int = None):
 		self.fourier.append(solution.fourier)
+		self.lambda_rig.append(getattr(solution, "lambda_rig", None))
+		self.amplitudes.append(getattr(solution, "amplitudes", None))
 		self.omega.append(solution.omega)
 		self.iterations.append(iterations)
 		self.step_length.append(step_length)
@@ -143,13 +146,13 @@ class HarmonicBalanceMethod:
 
 		def fresh(omega):
 			point = seed(omega) if seed is not None else self.zero_initialization(omega)
-			return FourierOmegaPoint(point.fourier, float(omega))
+			return point.at_omega(omega)
 
 		for index, omega in enumerate(frequencies):
 			if previous is not None:
-				guess = FourierOmegaPoint(previous.fourier, float(omega))
+				guess = previous.at_omega(omega)
 			elif index == 0 and initial_guess is not None:
-				guess = FourierOmegaPoint(initial_guess.fourier, float(omega))
+				guess = initial_guess.at_omega(omega)
 			else:
 				guess = fresh(omega)
 			iterations, success, residue = 0, False, np.inf
@@ -291,11 +294,16 @@ class HarmonicBalanceMethod:
 			print("\nTerminate: solver failure at initial solution (empty solution set)")
 			return solution_set
 		initial_amplitude = max(norm(asarray(solution.fourier)), np.sqrt(np.finfo(float).eps))
+		initial_solution = solution
 
 		for solution_number in range(1, maximum_number_of_solutions):
-			
+
 			previous_solution: FourierOmegaPoint = solution
-			if continuation_coordinate_scaling == "auto":
+			if continuation_coordinate_scaling == "auto" and hasattr(self.freq_domain_ode, "coordinate_scale"):
+				# the problem scales each block of its unknowns separately
+				coordinate_scale = self.freq_domain_ode.coordinate_scale(
+					previous_solution, initial_solution, relative_state_step, frequency_scale)
+			elif continuation_coordinate_scaling == "auto":
 				state_scale = relative_state_step * max(norm(asarray(previous_solution.fourier)), initial_amplitude)
 				coordinate_scale = np.full(self.freq_domain_ode.real_dimension + 1, state_scale)
 				coordinate_scale[-1] = frequency_scale
@@ -382,4 +390,6 @@ class HarmonicBalanceMethod:
 		return solution_set
 
 	def zero_initialization(self, omega):
+		if hasattr(self.freq_domain_ode, "zero_initialization"):
+			return self.freq_domain_ode.zero_initialization(omega)
 		return FourierOmegaPoint.zero_amplitude(dimension=self.freq_domain_ode.d_int, omega=omega)
