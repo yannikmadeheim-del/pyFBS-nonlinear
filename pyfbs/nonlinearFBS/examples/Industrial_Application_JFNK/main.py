@@ -4,11 +4,15 @@ ControlArm, coupled by two bushings with a cubic spring-damper law on the 12 int
 
     f = k u + c v + alpha u^3        (diagonal, per DoF)
 
-AFT with harmonics 1, 3, 5, 7. The same branch is traced with three solver pipelines:
+AFT with harmonics 1, 3, 5, 7. The same branch is traced with four solver pipelines:
 
     analytic    NewtonRaphson + TangentPredictorBordered; dense analytic Jacobian, LU solve
     JFNK        NewtonKrylov + TangentPredictorKrylov; GMRES, J*v by forward differences
                 of the residual, no preconditioner
+    JFNK DFP    as JFNK, with GMRES right-preconditioned by the full Jacobian (finite
+                differences of the residual, LU). The preconditioner is reused along the
+                branch and rebuilt when GMRES needs more than zeta = 4 times the iterations
+                of the first solve after the last build (delayed frequency preconditioner)
     JFNK secant NewtonKrylov + SecantPredictor; corrector as JFNK, the predictor steps along
                 the secant through the last two solution points
 
@@ -32,7 +36,7 @@ from pyfbs.nonlinearFBS import (
     HarmonicBalanceMethod, ArcLengthParameterization,
     NewtonRaphson, TangentPredictorBordered,
     NewtonKrylov, TangentPredictorKrylov, SecantPredictor,
-    FiniteDifferenceJVP, IdentityPreconditioner, ScipyGMRES,
+    FiniteDifferenceJVP, IdentityPreconditioner, FullJacobianPreconditioner, ScipyGMRES,
 )
 
 # --- Parameters ---------------------------------------------------------------
@@ -42,7 +46,7 @@ MODAL_DAMPING = 0.01
 F0 = 10.0                            # excitation amplitude [N]
 F_DIR = (0.0, 1.0, 0.0)              # VP force direction, global axes, unit length
 OUT_CHANNEL = "Subframe Sensor middle y"
-HARMONICS = [1, 3, 5, 7]
+HARMONICS = [1,3,5,7]
 
 # corrector, predictor and extra corrector settings of each pipeline
 JFNK_KWARGS = {"jacobian_vector_product": FiniteDifferenceJVP(),
@@ -51,10 +55,14 @@ JFNK_KWARGS = {"jacobian_vector_product": FiniteDifferenceJVP(),
 PIPELINES = {
     "analytic": dict(corrector=NewtonRaphson, predictor=TangentPredictorBordered, solver_kwargs={}),
     "JFNK": dict(corrector=NewtonKrylov, predictor=TangentPredictorKrylov, solver_kwargs=JFNK_KWARGS),
+    "JFNK DFP": dict(corrector=NewtonKrylov, predictor=TangentPredictorKrylov,
+                     solver_kwargs={"jacobian_vector_product": FiniteDifferenceJVP(),
+                                    "preconditioner": FullJacobianPreconditioner(zeta=3.0),
+                                    "krylov_solver": ScipyGMRES(relative_tolerance=1e-6)}),
     "JFNK secant": dict(corrector=NewtonKrylov, predictor=SecantPredictor, solver_kwargs=JFNK_KWARGS),
 }
 STYLES = {"analytic": dict(color="k", lw=2.0), "JFNK": dict(color="C3", ls="--"),
-          "JFNK secant": dict(color="C0", ls=":")}
+          "JFNK DFP": dict(color="C2", ls="-."), "JFNK secant": dict(color="C0", ls=":")}
 
 
 def per_dof(trans, rot):

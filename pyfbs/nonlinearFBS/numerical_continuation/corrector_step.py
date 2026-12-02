@@ -151,6 +151,7 @@ class NewtonKrylov(NewtonRaphson):
 		y, converged, iterations = self.krylov_solver.solve(apply_A, self.residue)
 		self.delta = right(y)
 		self.krylov_iter.append(iterations)
+		self.preconditioner.record_krylov_iterations(iterations)
 
 	def get_converged_result(self, iteration: int, return_jacobian: bool):
 		if not return_jacobian:

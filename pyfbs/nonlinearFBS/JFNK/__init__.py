@@ -11,6 +11,8 @@ from .directional_derivative import (
 from .preconditioner import (
     Preconditioner,
     IdentityPreconditioner,
+    DelayedPreconditioner,
+    FullJacobianPreconditioner,
 )
 
 from .krylov_solver import (
@@ -25,6 +27,8 @@ __all__ = [
     "FiniteDifferenceJVP",
     "Preconditioner",
     "IdentityPreconditioner",
+    "DelayedPreconditioner",
+    "FullJacobianPreconditioner",
     "KrylovSolver",
     "ScipyGMRES",
 ]

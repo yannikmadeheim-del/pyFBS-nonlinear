@@ -14,6 +14,7 @@ from pyfbs.nonlinearFBS import (
     NewtonRaphson, NewtonKrylov,
     TangentPredictorBordered, TangentPredictorKrylov, SecantPredictor,
     FiniteDifferenceJVP, ScipyGMRES, ForwardDifference, CentralDifference,
+    DelayedPreconditioner, FullJacobianPreconditioner,
 )
 
 SAMPLE_NUMBER = 64
@@ -170,6 +171,84 @@ def test_newton_krylov_matches_newton_raphson(scaled):
     assert _rel(np.asarray(x_k.fourier), np.asarray(x_r.fourier)) < 1e-6
     assert jacobian_k is krylov.jvp                 # the linearized JVP object, not a matrix
     assert all(0 < k <= n for k in krylov.krylov_iter)
+
+
+# ---------------------------------------------------------------------------
+# Preconditioners
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("scaled", [False, True])
+def test_full_jacobian_preconditioner(scaled):
+    """The finite-difference build matches the analytic Jacobian, and apply_inverse
+    returns P^-1 w with P = J D."""
+    problem = _build()
+    x = _point(_coefficients())
+    residual = problem.compute_residue_RI(x)
+    J = problem.compute_jacobian_of_residue_RI(x)
+    n = len(residual)
+    scale = 10.0 ** np.random.default_rng(6).uniform(-1, 1, (n, 1)) * AMPLITUDE if scaled else None
+
+    preconditioner = FullJacobianPreconditioner()
+    preconditioner.update(problem.compute_residue_RI, x, residual, scale)
+    assert _rel(preconditioner.matrix, J) < 1e-6
+    assert preconditioner.factorizations == 1
+    assert preconditioner.build_evaluations == n
+
+    w = np.random.default_rng(7).standard_normal((n, 1))
+    D = np.ones((n, 1)) if scale is None else scale
+    assert _rel((J * D.T) @ preconditioner.apply_inverse(w), w) < 1e-6
+
+
+class _CountingPreconditioner(DelayedPreconditioner):
+    """Only counts builds, so the rebuild rule can be tested without a residual."""
+
+    def build(self, function, x, residual, scale=None):
+        pass
+
+    def apply_inverse(self, w):
+        return w
+
+
+def test_delayed_rebuild_rule():
+    residual = np.zeros((4, 1))
+    preconditioner = _CountingPreconditioner(zeta=2.0)
+
+    preconditioner.update(None, None, residual)              # first call: build
+    preconditioner.record_krylov_iterations(5)               # reference = 5
+    for iterations in (7, 10):                               # <= 2 * 5: reuse
+        preconditioner.update(None, None, residual)
+        preconditioner.record_krylov_iterations(iterations)
+    assert preconditioner.factorizations == 1
+    preconditioner.record_krylov_iterations(11)              # > 2 * 5: rebuild
+    preconditioner.update(None, None, residual)
+    assert preconditioner.factorizations == 2
+
+    preconditioner.update(None, None, np.zeros((5, 1)))      # size n -> n+1: rebuild
+    assert preconditioner.factorizations == 3
+
+    every_step = _CountingPreconditioner(zeta=0.0)
+    for _ in range(4):
+        every_step.update(None, None, residual)
+        every_step.record_krylov_iterations(3)
+    assert every_step.factorizations == 4
+
+
+def test_newton_krylov_with_full_jacobian_preconditioner():
+    """Rebuilt at every Newton step (zeta = 0), P is the current Jacobian up to the
+    finite-difference error, so GMRES needs only a few iterations per step."""
+    problem = _build()
+    coefficients = 0.1 * _coefficients()
+    raphson = NewtonRaphson(problem.compute_residue_RI, problem.compute_jacobian_of_residue_RI,
+                            30, 1e-9)
+    preconditioner = FullJacobianPreconditioner(zeta=0.0)
+    krylov = NewtonKrylov(problem.compute_residue_RI, None, 30, 1e-9, preconditioner=preconditioner)
+    x_r, _, success_r = raphson.solve(_point(coefficients))
+    x_k, _, success_k = krylov.solve(_point(coefficients))
+
+    assert success_r and success_k
+    assert _rel(np.asarray(x_k.fourier), np.asarray(x_r.fourier)) < 1e-6
+    assert preconditioner.factorizations == len(krylov.krylov_iter)
+    assert all(k <= 3 for k in krylov.krylov_iter)
 
 
 # ---------------------------------------------------------------------------

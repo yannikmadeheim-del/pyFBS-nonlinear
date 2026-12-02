@@ -76,6 +76,8 @@ from .JFNK import (
     FiniteDifferenceJVP,
     Preconditioner,
     IdentityPreconditioner,
+    DelayedPreconditioner,
+    FullJacobianPreconditioner,
     KrylovSolver,
     ScipyGMRES,
 )
@@ -96,5 +98,6 @@ __all__ = [
     "SolutionSet", "FrequencySweepResult", "HarmonicBalanceMethod",
     "ForwardDifference", "CentralDifference", "FiniteDifferenceJacobian",
     "EpsilonParameter", "NitsolStep", "JacobianVectorProduct", "FiniteDifferenceJVP",
-    "Preconditioner", "IdentityPreconditioner", "KrylovSolver", "ScipyGMRES",
+    "Preconditioner", "IdentityPreconditioner", "DelayedPreconditioner",
+    "FullJacobianPreconditioner", "KrylovSolver", "ScipyGMRES",
 ]
