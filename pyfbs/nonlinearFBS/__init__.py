@@ -34,6 +34,7 @@ from .nonlinear_method import (
     DLFTContact,
     DLFTContactAFT,
     ComplexStiffness,
+    CombinedJointLaw,
 )
 
 from .hbm_problems import FBSProblem, FBSProblem_inc_rigid
@@ -89,7 +90,7 @@ __all__ = [
     "Fourier", "Fourier_Real", "FourierOmegaPoint", "ExtendedOmegaPoint",
     "JacobianFourier", "JacobianFourier_Real", "block_diag_stack_to_RI",
     "FRFProvider", "NumericalFRF", "ExperimentalFRF", "ModalVPFRF", "BlockDiagonalFRF",
-    "NonlinearMethod", "AFT", "DLFTContact", "DLFTContactAFT", "ComplexStiffness",
+    "NonlinearMethod", "AFT", "DLFTContact", "DLFTContactAFT", "ComplexStiffness", "CombinedJointLaw",
     "FBSProblem", "FBSProblem_inc_rigid",
     "NewtonRaphson", "NewtonKrylov", "CorrectorParameterization",
     "OrthogonalParameterization", "ArcLengthParameterization",

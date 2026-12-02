@@ -169,6 +169,7 @@ class FourierOmegaPoint(object):
         self.H_kernel = None         # DLFT+AFT: JacobianFourier of the contact indicator b_k
         self.P_kernel = None         # DLFT+AFT: JacobianFourier of df^F/df^N
         self.GdotF = None            # DLFT+AFT: JacobianFourier of df^F/dqdot^F,rel
+        self.sub_points = None       # CombinedJointLaw: points of the AFT and stiffness-map pairs
 
     @staticmethod
     def new_from_RI_omega(RI_omega: array):

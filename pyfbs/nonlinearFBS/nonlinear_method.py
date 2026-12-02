@@ -3,7 +3,7 @@ from numpy import eye, block, kron, diag, zeros_like
 from abc import ABC, abstractmethod
 import warnings
 
-from .dynamical_system import FBS_SystemComplexStiffness
+from .dynamical_system import FBS_System, FBS_SystemComplexStiffness
 from .frequency_domain import (
     Fourier, Fourier_Real, FourierOmegaPoint,
     JacobianFourier_Real, block_diag_stack_to_RI,
@@ -527,3 +527,100 @@ class ComplexStiffness(NonlinearMethod):
         values = _per_dof_broadcast(
             ode.complex_stiffness_derivative_omega(x.omega, amplitude), amplitude) * Q
         return np.concatenate((values.real, values.imag)).reshape(-1, 1)
+
+
+class _SubInterface:
+    """The interface a sub-method of CombinedJointLaw is bound to: its own
+    pair count and its own law object."""
+
+    def __init__(self, d_int: int, ode):
+        self.d_int = d_int
+        self.ode = ode
+
+
+class CombinedJointLaw(NonlinearMethod):
+    r"""
+    AFT force law and complex stiffness map on subsets of the interface pairs:
+
+        F_int = L^A,T F^A(L^A Q_rel) + L^K,T F^K(L^K Q_rel)
+
+    F^A comes from an unchanged AFT on the n_A pairs selected by L^A, F^K from
+    an unchanged ComplexStiffness on the n_K pairs selected by L^K. Each
+    sub-method sees its own pairs as the whole interface: a point with the
+    localised coefficients and an interface with its own law object. The law
+    objects replace the problem's system, so the system only supplies B and the
+    excitation. The sets may overlap (both forces act and add); a pair in
+    neither set carries no force; either set may be empty. A non-empty L^K
+    requires harmonics = [1] (checked by ComplexStiffness.bind).
+
+    :param L_A: (n_A, n_int) Boolean localisation of the AFT pairs, orthonormal rows.
+    :param aft_law: FBS_System with interface_force and its Jacobians on the n_A pairs.
+    :param L_K: (n_K, n_int) Boolean localisation of the stiffness-map pairs, orthonormal rows.
+    :param stiffness_law: FBS_SystemComplexStiffness with k*_j on the n_K pairs.
+    """
+
+    def __init__(self, L_A=None, aft_law=None, L_K=None, stiffness_law=None):
+        self.L_A = None if L_A is None else np.asarray(L_A, dtype=float)
+        self.L_K = None if L_K is None else np.asarray(L_K, dtype=float)
+        self.aft_law, self.stiffness_law = aft_law, stiffness_law
+        self._aft, self._stiffness = AFT(), ComplexStiffness()
+
+    def bind(self, problem) -> None:
+        self._problem = problem
+        n_int = problem.d_int
+        self.L_A = np.zeros((0, n_int)) if self.L_A is None else self.L_A
+        self.L_K = np.zeros((0, n_int)) if self.L_K is None else self.L_K
+        for name, L in (("L_A", self.L_A), ("L_K", self.L_K)):
+            if L.ndim != 2 or L.shape[1] != n_int:
+                raise ValueError(f"{name} must have {n_int} columns (interface pairs), got shape {L.shape}")
+            if not np.allclose(L @ L.T, eye(L.shape[0])):
+                raise ValueError(f"{name} must have orthonormal rows ({name} {name}^T = I)")
+        self.n_A, self.n_K = self.L_A.shape[0], self.L_K.shape[0]
+        if self.n_A > 0:
+            if not isinstance(self.aft_law, FBS_System):
+                raise TypeError("Non-empty L_A requires aft_law to be an FBS_System")
+            self._aft.bind(_SubInterface(self.n_A, self.aft_law))
+        if self.n_K > 0:
+            self._stiffness.bind(_SubInterface(self.n_K, self.stiffness_law))
+        # the localisation matrices carry no frequency dependence
+        self.LA_RI = _localisation_to_RI(self.L_A)
+        self.LK_RI = _localisation_to_RI(self.L_K)
+
+    def _sub_points(self, x: FourierOmegaPoint):
+        """Points with the coefficients of the AFT and the stiffness-map pairs,
+        cached on x, so the sub-methods keep their caches across F, J and dF/domega."""
+        if x.sub_points is None:
+            Q = x.fourier.coefficients                                   # (Nh, n_int, 1)
+            x.sub_points = (FourierOmegaPoint(Fourier(self.L_A @ Q), x.omega),
+                            FourierOmegaPoint(Fourier(self.L_K @ Q), x.omega))
+        return x.sub_points
+
+    def compute_F_int(self, x: FourierOmegaPoint, ode) -> np.ndarray:
+        """The problem's ode is not used; each sub-method uses its own law object."""
+        x_A, x_K = self._sub_points(x)
+        Nh = Fourier.number_of_harmonics
+        F = np.zeros((Nh, self._problem.d_int, 1), dtype=complex)
+        if self.n_A > 0:
+            F += self.L_A.T @ self._aft.compute_F_int(x_A, self.aft_law).reshape(Nh, self.n_A, 1)
+        if self.n_K > 0:
+            F += self.L_K.T @ self._stiffness.compute_F_int(x_K, self.stiffness_law).reshape(Nh, self.n_K, 1)
+        return F.reshape(-1, 1)
+
+    def compute_J_int_RI(self, x: FourierOmegaPoint, ode) -> np.ndarray:
+        x_A, x_K = self._sub_points(x)
+        n = 2 * Fourier.number_of_harmonics * self._problem.d_int
+        J = np.zeros((n, n))
+        if self.n_A > 0:
+            J += self.LA_RI.T @ self._aft.compute_J_int_RI(x_A, self.aft_law) @ self.LA_RI
+        if self.n_K > 0:
+            J += self.LK_RI.T @ self._stiffness.compute_J_int_RI(x_K, self.stiffness_law) @ self.LK_RI
+        return J
+
+    def compute_dF_int_domega_RI(self, x: FourierOmegaPoint, ode) -> np.ndarray:
+        x_A, x_K = self._sub_points(x)
+        dF = np.zeros((2 * Fourier.number_of_harmonics * self._problem.d_int, 1))
+        if self.n_A > 0:
+            dF += self.LA_RI.T @ self._aft.compute_dF_int_domega_RI(x_A, self.aft_law)
+        if self.n_K > 0:
+            dF += self.LK_RI.T @ self._stiffness.compute_dF_int_domega_RI(x_K, self.stiffness_law)
+        return dF

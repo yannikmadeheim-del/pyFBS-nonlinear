@@ -16,7 +16,7 @@ import pytest
 from scipy.linalg import block_diag
 
 from pyfbs.nonlinearFBS import (
-    AFT, BlockDiagonalFRF, ComplexStiffness, DLFTContact, DLFTContactAFT, ExtendedOmegaPoint,
+    AFT, BlockDiagonalFRF, CombinedJointLaw, ComplexStiffness, DLFTContact, DLFTContactAFT, ExtendedOmegaPoint,
     FBSProblem, FBSProblem_inc_rigid, FBS_System, FBS_SystemComplexStiffness,
     Fourier, FourierOmegaPoint, HarmonicBalanceMethod, NumericalFRF, SolutionSet,
     block_diag_stack_to_RI,
@@ -441,3 +441,80 @@ def test_dlft_with_rigid_pairs_matches_central_differences(hbm_harmonics, method
 
     np.testing.assert_allclose(analytic_state, numeric_state, rtol=0, atol=1e-6 * np.abs(analytic_state).max())
     np.testing.assert_allclose(analytic_omega, numeric_omega, rtol=0, atol=1e-6 * np.abs(analytic_omega).max())
+
+
+# ---------------------------------------------------------------------------
+# CombinedJointLaw
+# ---------------------------------------------------------------------------
+
+def _assert_same_problem_outputs(reference, problem, make_point):
+    for evaluate in ("compute_residue_RI", "compute_jacobian_of_residue_RI", "compute_derivative_wrt_omega_RI"):
+        expected = getattr(reference, evaluate)(make_point())
+        actual = getattr(problem, evaluate)(make_point())
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12 * np.abs(expected).max())
+
+
+def test_combined_law_without_stiffness_pairs_equals_aft(hbm_harmonics):
+    system = _TwoSubstructures()
+    provider = system.block_diagonal_provider()
+    reference = FBSProblem_inc_rigid(system, provider, AFT(), rigid_pairs=[1])
+    problem = FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_A=np.eye(1), aft_law=system),
+                                   rigid_pairs=[1])
+    _assert_same_problem_outputs(reference, problem, lambda: _random_extended_point(reference))
+
+
+def test_combined_law_without_aft_pairs_equals_complex_stiffness():
+    HarmonicBalanceMethod.update_dependencies(np.array([1]), SAMPLE_NUMBER)
+    system = _TwoSubstructuresStiffness()
+    provider = _TwoSubstructures().block_diagonal_provider()
+    reference = FBSProblem_inc_rigid(system, provider, ComplexStiffness(), rigid_pairs=[1])
+    problem = FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_K=np.eye(1), stiffness_law=system),
+                                   rigid_pairs=[1])
+    _assert_same_problem_outputs(reference, problem, lambda: _random_extended_point(reference))
+
+
+def test_combined_law_mixed_pairs_matches_central_differences():
+    HarmonicBalanceMethod.update_dependencies(np.array([1]), SAMPLE_NUMBER)
+    system = _TwoSubstructures()
+    method = CombinedJointLaw(L_A=np.array([[1.0, 0.0]]), aft_law=_TwoSubstructures(),
+                              L_K=np.array([[0.0, 1.0]]), stiffness_law=_TwoSubstructuresStiffness())
+    problem = FBSProblem_inc_rigid(system, system.block_diagonal_provider(), method)
+    point = _random_extended_point(problem)
+
+    numeric_state, numeric_omega = _central_difference_jacobian(problem, point)
+    analytic_state = problem.compute_jacobian_of_residue_RI(_random_extended_point(problem))
+    analytic_omega = problem.compute_derivative_wrt_omega_RI(_random_extended_point(problem))
+    np.testing.assert_allclose(analytic_state, numeric_state, rtol=0, atol=1e-6 * np.abs(analytic_state).max())
+    np.testing.assert_allclose(analytic_omega, numeric_omega, rtol=0, atol=1e-6 * np.abs(analytic_omega).max())
+
+
+def test_combined_law_overlapping_sets_add_forces():
+    HarmonicBalanceMethod.update_dependencies(np.array([1]), SAMPLE_NUMBER)
+    system, stiffness = _TwoSubstructures(), _TwoSubstructuresStiffness()
+    provider = system.block_diagonal_provider()
+    aft_only = FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_A=np.eye(2), aft_law=system))
+    stiffness_only = FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_K=np.eye(2), stiffness_law=stiffness))
+    both = FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_A=np.eye(2), aft_law=system,
+                                                                   L_K=np.eye(2), stiffness_law=stiffness))
+
+    def force(problem):
+        point = _random_extended_point(problem)
+        return problem.method.compute_F_int(point, problem.ode)
+
+    np.testing.assert_allclose(force(both), force(aft_only) + force(stiffness_only), rtol=1e-12)
+
+
+def test_combined_law_invalid_configurations_are_rejected():
+    system, stiffness = _TwoSubstructures(), _TwoSubstructuresStiffness()
+    provider = system.block_diagonal_provider()
+    HarmonicBalanceMethod.update_dependencies(np.array([1]), SAMPLE_NUMBER)
+    with pytest.raises(ValueError):          # wrong column count
+        FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_A=np.eye(3), aft_law=system))
+    with pytest.raises(ValueError):          # rows not orthonormal
+        FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_A=np.array([[2.0, 0.0]]), aft_law=system))
+    with pytest.raises(TypeError):           # AFT pairs without a time-domain law
+        FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_A=np.eye(2), aft_law=stiffness))
+
+    HarmonicBalanceMethod.update_dependencies(np.array([1, 3]), SAMPLE_NUMBER)
+    with pytest.raises(ValueError):          # stiffness map needs harmonics = [1]
+        FBSProblem_inc_rigid(system, provider, CombinedJointLaw(L_K=np.eye(2), stiffness_law=stiffness))
