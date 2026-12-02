@@ -15,6 +15,10 @@ Amplitude-dependent substructures: a substructure with a grounded cubic spring
 (exact first-harmonic admittance), rigidly coupled to a linear one, against a
 monolithic first-harmonic solution; analytic Jacobian including the amplitude
 column and rows against central differences.
+
+ExperimentalAmplitudeFRF: a (omega, a) table sampled from that analytic
+admittance as synthetic measured data; interpolation accuracy, domain rules
+and the solution in FBSProblem_inc_rigid against the analytic provider.
 """
 import numpy as np
 import pytest
@@ -22,7 +26,7 @@ from scipy.linalg import block_diag
 from scipy.optimize import brentq
 
 from pyfbs.nonlinearFBS import (
-    AFT, AmplitudeFRFProvider, BlockDiagonalFRF, CombinedJointLaw, ComplexStiffness, DLFTContact, DLFTContactAFT, ExtendedOmegaPoint,
+    AFT, AmplitudeFRFProvider, BlockDiagonalFRF, CombinedJointLaw, ExperimentalAmplitudeFRF, ComplexStiffness, DLFTContact, DLFTContactAFT, ExtendedOmegaPoint,
     FBSProblem, FBSProblem_inc_rigid, FBS_System, FBS_SystemComplexStiffness,
     FRFProvider, Fourier, FourierOmegaPoint, HarmonicBalanceMethod, NumericalFRF, SolutionSet,
     block_diag_stack_to_RI,
@@ -607,11 +611,11 @@ class _DuffingCoupled(FBS_System):
     on A0). B: linear chain of 3 masses. Pairs A1-B0 and A2-B2; a diagonal
     cubic spring-damper law is available for compliant pairs."""
 
-    def __init__(self, alpha=5.0e9):
+    def __init__(self, alpha=5.0e9, beta=2.0e-5):
         self.M_A, self.K_A = _chain(3, 1.0, 1.0e4)
-        self.C_A = 2.0e-5 * self.K_A
+        self.C_A = beta * self.K_A                    # stiffness-proportional damping
         self.M_B, self.K_B = _chain(3, 0.5, 2.0e4)
-        self.C_B = 2.0e-5 * self.K_B
+        self.C_B = beta * self.K_B
         self.alpha = alpha
         self.B_coupling = np.zeros((2, 6))
         self.B_coupling[0, 1], self.B_coupling[0, 3] = 1.0, -1.0
@@ -754,3 +758,119 @@ def test_amplitude_layer_invalid_configurations_are_rejected():
     HarmonicBalanceMethod.update_dependencies(np.array([1]), SAMPLE_NUMBER)
     with pytest.raises(ValueError):                   # DLFT prediction would depend on a
         FBSProblem_inc_rigid(system, system.provider(), DLFTContact(), rigid_pairs=[1])
+
+
+
+# ---------------------------------------------------------------------------
+# ExperimentalAmplitudeFRF
+# ---------------------------------------------------------------------------
+
+# better-damped substructure A: its own resonances must be resolvable by the table
+TABLE_BETA, TABLE_ALPHA = 2.0e-3, 1.0e12
+TABLE_OMEGA = np.linspace(40.0, 66.0, 53)
+TABLE_AMPLITUDE = np.linspace(0.0, 1.5e-4, 31)
+
+
+def _amplitude_table(provider, omega_grid, amplitude_grid):
+    """Synthetic measured data: Y(omega_p, a_q) of all DoFs, (P, M, n, n)."""
+    dofs = np.arange(provider.n_dofs)
+    return np.array([[provider.compute_FRF(w, a, [1], dofs, dofs)[0] for a in amplitude_grid]
+                     for w in omega_grid])
+
+
+def _table_setup(omega_grid=TABLE_OMEGA, amplitude_grid=TABLE_AMPLITUDE):
+    """System, analytic provider of A and the table provider sampled from it."""
+    system = _DuffingCoupled(alpha=TABLE_ALPHA, beta=TABLE_BETA)
+    analytic = _CubicGroundFRF(system.M_A, system.C_A, system.K_A, system.alpha, control_dof=0)
+    table = ExperimentalAmplitudeFRF(omega_grid, amplitude_grid,
+                                     _amplitude_table(analytic, omega_grid, amplitude_grid), control_dof=0)
+    return system, analytic, table
+
+
+def _table_problem(system, table, method=None, rigid_pairs=(0, 1)):
+    provider = BlockDiagonalFRF([table, _MatrixFRF(system.M_B, system.C_B, system.K_B)])
+    return FBSProblem_inc_rigid(system, provider, method, rigid_pairs=list(rigid_pairs))
+
+
+def test_experimental_amplitude_frf_interpolation_accuracy():
+    _, analytic, table = _table_setup()
+    dofs = np.arange(3)
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        omega, amplitude = rng.uniform(41.0, 65.0), rng.uniform(1.0e-5, 1.4e-4)
+        for evaluate, tolerance in ((lambda P: P.compute_FRF(omega, amplitude, [1], dofs, dofs), 1e-3),
+                                    (lambda P: P.compute_FRF_derivative(omega, amplitude, [1], dofs, dofs, None), 1e-2),
+                                    (lambda P: P.compute_FRF_derivative_amplitude(omega, amplitude, [1], dofs, dofs), 1e-2)):
+            expected, actual = evaluate(analytic), evaluate(table)
+            assert np.abs(actual - expected).max() < tolerance * np.abs(expected).max()
+
+
+def test_experimental_amplitude_frf_domain_rules():
+    omega_grid, amplitude_grid = np.linspace(50.0, 60.0, 5), np.linspace(2.0e-5, 1.0e-4, 5)
+    _, _, table = _table_setup(omega_grid, amplitude_grid)
+    dofs = np.arange(3)
+    assert table.reference_amplitude == 2.0e-5
+
+    with pytest.warns(UserWarning):                   # below the smallest level: value of that level held
+        held = table.compute_FRF(55.0, 1.0e-5, [1], dofs, dofs)
+    np.testing.assert_allclose(held, table.compute_FRF(55.0, 2.0e-5, [1], dofs, dofs))
+    with pytest.warns(UserWarning):
+        assert not np.any(table.compute_FRF_derivative_amplitude(55.0, 1.0e-5, [1], dofs, dofs))
+
+    for omega, amplitude in ((55.0, 2.0e-4), (45.0, 5.0e-5), (65.0, 5.0e-5)):
+        with pytest.raises(ValueError):               # above the largest level / outside the frequency grid
+            table.compute_FRF(omega, amplitude, [1], dofs, dofs)
+    with pytest.raises(ValueError):
+        table.compute_FRF(55.0, 5.0e-5, [1, 3], dofs, dofs)
+
+    Y = table.Y_table
+    for arguments in ((omega_grid[::-1], amplitude_grid, Y[::-1]),          # not increasing
+                      (omega_grid[:3], amplitude_grid, Y[:3]),              # fewer than 4 samples
+                      (omega_grid, amplitude_grid, Y[:, :, 0, 0])):         # wrong table shape
+        with pytest.raises(ValueError):
+            ExperimentalAmplitudeFRF(*arguments, control_dof=0)
+    with pytest.raises(ValueError):
+        ExperimentalAmplitudeFRF(omega_grid, amplitude_grid, Y, control_dof=3)
+
+
+def test_experimental_amplitude_frf_jacobian_matches_central_differences(first_harmonic):
+    system, _, table = _table_setup()
+    problem = _table_problem(system, table, AFT(), rigid_pairs=[1])
+    random_point = _random_extended_point(problem, omega=56.0)
+
+    def point():                                      # amplitude inside the table
+        return ExtendedOmegaPoint(Fourier(random_point.fourier.coefficients.copy()),
+                                  Fourier(random_point.lambda_rig.coefficients.copy()), [1.0e-4], 56.0)
+
+    numeric_state, numeric_omega = _central_difference_jacobian(problem, point())
+    analytic_state = problem.compute_jacobian_of_residue_RI(point())
+    analytic_omega = problem.compute_derivative_wrt_omega_RI(point())
+    np.testing.assert_allclose(analytic_state, numeric_state, rtol=0, atol=1e-6 * np.abs(analytic_state).max())
+    np.testing.assert_allclose(analytic_omega, numeric_omega, rtol=0, atol=1e-6 * np.abs(analytic_omega).max())
+
+
+def test_experimental_amplitude_frf_solution_matches_analytic_provider(first_harmonic):
+    system, _, table = _table_setup()
+    from_table = _table_problem(system, table)
+    from_analytic = FBSProblem_inc_rigid(system, system.provider(), None, rigid_pairs=[0, 1])
+    omega = 56.0
+
+    solution_table = _newton(from_table, from_table.linear_initialization(omega))
+    solution_analytic = _newton(from_analytic, from_analytic.linear_initialization(omega))
+    assert solution_analytic.amplitudes[0] < 1.4e-4                  # inside the table
+    np.testing.assert_allclose(solution_table.amplitudes, solution_analytic.amplitudes, rtol=1e-3)
+    response_table, _ = from_table.compute_full_response(solution_table)
+    response_analytic, _ = from_analytic.compute_full_response(solution_analytic)
+    np.testing.assert_allclose(response_table.coefficients, response_analytic.coefficients,
+                               rtol=0, atol=1e-3 * np.abs(response_analytic.coefficients).max())
+
+
+def test_experimental_amplitude_frf_reference_amplitude_starts_linear_initialization(first_harmonic):
+    omega_grid, amplitude_grid = np.linspace(50.0, 60.0, 5), np.linspace(2.0e-5, 1.0e-4, 5)
+    system, _, table = _table_setup(omega_grid, amplitude_grid)
+    problem = _table_problem(system, table)
+    assert list(problem.frf_provider.reference_amplitudes) == [2.0e-5]
+    default_start = problem.linear_initialization(55.0)
+    explicit_start = problem.linear_initialization(55.0, amplitudes=[2.0e-5])
+    np.testing.assert_allclose(default_start.amplitudes, explicit_start.amplitudes)
+    np.testing.assert_allclose(np.asarray(default_start), np.asarray(explicit_start))

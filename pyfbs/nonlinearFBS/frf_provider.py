@@ -3,8 +3,9 @@ import scipy.sparse as sparse
 from scipy.sparse.linalg import splu
 from numpy import zeros, eye, array
 from numpy.fft import rfft, irfft
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicSpline, RectBivariateSpline
 from scipy.linalg import block_diag
+import warnings
 from abc import ABC, abstractmethod
 from ..mck.mck import Model, _active_static_dofs
 from .frequency_domain import Fourier, FourierOmegaPoint
@@ -542,6 +543,102 @@ class AmplitudeFRFProvider(ABC):
         if list(np.atleast_1d(harmonics)) != [1]:
             raise ValueError(f"Amplitude-dependent admittances exist for harmonics = [1] only, "
                              f"got {list(np.atleast_1d(harmonics))}")
+
+
+class ExperimentalAmplitudeFRF(AmplitudeFRFProvider):
+    """
+    First-harmonic admittance of one amplitude-dependent substructure from
+    tabulated (e.g. response-controlled) measurements, Y(omega_p, a_q),
+    interpolated with bicubic splines over (omega, a), separately for the real
+    and the imaginary part of every entry.
+
+    All columns of one table entry (omega_p, a_q) must belong to the same
+    amplitude a_q at the control DoF. Below the smallest tabulated amplitude the
+    value of the smallest level is held (linear small-amplitude limit, zero
+    amplitude derivative); an amplitude above the largest level or a frequency
+    outside the grid raises ValueError.
+
+    :param omega: frequency grid, strictly increasing, shape (P,) [rad/s], P >= 4
+    :param amplitude: amplitude grid at the control DoF, strictly increasing,
+        shape (M,), M >= 4, physical peak amplitude in the units of Y
+    :param Y: receptance table, shape (P, M, n_out, n_in), complex
+    :param control_dof: local output index of the control DoF
+    """
+
+    def __init__(self, omega, amplitude, Y, control_dof):
+        self.omega_grid = np.asarray(omega, dtype=float)
+        self.amplitude_grid = np.asarray(amplitude, dtype=float)
+        self.Y_table = np.asarray(Y, dtype=complex)
+        if self.omega_grid.ndim != 1 or self.amplitude_grid.ndim != 1 or self.Y_table.ndim != 4:
+            raise ValueError("omega and amplitude must be 1D and Y 4D (P, M, n_out, n_in)")
+        if self.Y_table.shape[:2] != (len(self.omega_grid), len(self.amplitude_grid)):
+            raise ValueError(f"Y must have shape (P, M, n_out, n_in) with (P, M) = "
+                             f"({len(self.omega_grid)}, {len(self.amplitude_grid)}), got {self.Y_table.shape}")
+        if not np.all(np.diff(self.omega_grid) > 0) or not np.all(np.diff(self.amplitude_grid) > 0):
+            raise ValueError("omega and amplitude grids must be strictly increasing")
+        if len(self.omega_grid) < 4 or len(self.amplitude_grid) < 4:
+            raise ValueError("at least 4 samples along each axis are needed for bicubic splines")
+        self._control_dof = int(control_dof)
+        if not 0 <= self._control_dof < self.n_dofs_out:
+            raise ValueError(f"control_dof must lie in [0, {self.n_dofs_out})")
+        self.reference_amplitude = float(self.amplitude_grid[0])
+        self._splines = {}                 # (out, in) -> (spline of Re, spline of Im), built on first use
+
+    @property
+    def n_dofs(self) -> int:
+        return self.Y_table.shape[2]       # alias of n_dofs_out
+
+    @property
+    def n_dofs_out(self) -> int:
+        return self.Y_table.shape[2]
+
+    @property
+    def n_dofs_in(self) -> int:
+        return self.Y_table.shape[3]
+
+    @property
+    def control_dof(self) -> int:
+        return self._control_dof
+
+    def _spline(self, row, column):
+        if (row, column) not in self._splines:
+            entry = self.Y_table[:, :, row, column]                      # (P, M)
+            self._splines[(row, column)] = (RectBivariateSpline(self.omega_grid, self.amplitude_grid, entry.real),
+                                            RectBivariateSpline(self.omega_grid, self.amplitude_grid, entry.imag))
+        return self._splines[(row, column)]
+
+    def _evaluate(self, omega, amplitude, harmonics, out_dofs, in_dofs, d_omega=0, d_amplitude=0):
+        """Y or one partial derivative at [out_dofs, in_dofs], (1, |out|, |in|)."""
+        self._check_first_harmonic(harmonics)
+        if not self.omega_grid[0] <= omega <= self.omega_grid[-1]:
+            raise ValueError(f"omega = {omega:.6g} rad/s is outside the table "
+                             f"[{self.omega_grid[0]:.6g}, {self.omega_grid[-1]:.6g}] rad/s")
+        if amplitude > self.amplitude_grid[-1]:
+            raise ValueError(f"amplitude {amplitude:.6g} above the largest tabulated level "
+                             f"{self.amplitude_grid[-1]:.6g}")
+        below = amplitude < self.amplitude_grid[0]
+        if below:
+            warnings.warn("ExperimentalAmplitudeFRF: amplitude below the smallest tabulated level - "
+                          "holding the value of the smallest level (linear small-amplitude limit)")
+            if d_amplitude:
+                return np.zeros((1, np.size(out_dofs), np.size(in_dofs)), dtype=complex)
+            amplitude = self.amplitude_grid[0]
+        values = np.empty((np.size(out_dofs), np.size(in_dofs)), dtype=complex)
+        for i, row in enumerate(np.atleast_1d(out_dofs)):
+            for j, column in enumerate(np.atleast_1d(in_dofs)):
+                spline_re, spline_im = self._spline(int(row), int(column))
+                values[i, j] = (spline_re.ev(omega, amplitude, dx=d_omega, dy=d_amplitude)
+                                + 1j * spline_im.ev(omega, amplitude, dx=d_omega, dy=d_amplitude))
+        return values[None]
+
+    def compute_FRF(self, omega, amplitude, harmonics, out_dofs, in_dofs):
+        return self._evaluate(omega, amplitude, harmonics, out_dofs, in_dofs)
+
+    def compute_FRF_derivative(self, omega, amplitude, harmonics, out_dofs, in_dofs, Y_cache):
+        return self._evaluate(omega, amplitude, harmonics, out_dofs, in_dofs, d_omega=1)
+
+    def compute_FRF_derivative_amplitude(self, omega, amplitude, harmonics, out_dofs, in_dofs):
+        return self._evaluate(omega, amplitude, harmonics, out_dofs, in_dofs, d_amplitude=1)
 
 
 class BlockDiagonalFRF(FRFProvider):
