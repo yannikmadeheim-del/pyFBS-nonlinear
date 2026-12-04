@@ -7,12 +7,11 @@ by one Duffing joint law on all six DoFs:
 
     f = k q_rel + alpha q_rel^3 + c qdot_rel
 
-Three systems share the setup and the law parameters:
-    TestbenchJointDuffingComplexStiffness -- first-harmonic complex stiffness
-        k* = k + 3/4 alpha a^2 + i omega c, solved with ComplexStiffness
-    TestbenchJointDuffingTable -- the same complex stiffness from a table
-        (duffing_table), interpolated by FBS_SystemComplexStiffnessExperimental
-    TestbenchJointDuffingAFT -- the time-domain law, solved with AFT
+Three forms of the law:
+    DuffingComplexStiffness -- first-harmonic complex stiffness
+        k* = k + 3/4 alpha a^2 + i omega c, for a ComplexStiffnessJoint
+    duffing_table -- the same complex stiffness as a table, for ComplexStiffnessTable
+    DuffingLaw -- the time-domain law, for an AFTJoint
 Units: m, N, rad, s.
 """
 
@@ -23,7 +22,7 @@ import numpy as np
 import pandas as pd
 
 import pyfbs
-from pyfbs.nonlinearFBS import FBS_System, FBS_SystemComplexStiffness, FBS_SystemComplexStiffnessExperimental
+from pyfbs.nonlinearFBS import ComplexStiffnessLaw, TimeDomainLaw
 
 # --- Data ---------------------------------------------------------------------
 HERE = Path(__file__).resolve().parent
@@ -100,67 +99,34 @@ out_full = 0                 # first A reference DoF
 inp_full = nA + N_IF         # first B reference DoF
 
 
-class TestbenchJointDuffingComplexStiffness(FBS_SystemComplexStiffness):
+class DuffingComplexStiffness(ComplexStiffnessLaw):
     """First-harmonic complex stiffness of f = k q + alpha q^3 + c qdot,
     k* = k + 3/4 alpha a^2 + i omega c, diagonal on all six VP DoFs."""
-    def __init__(self, k, alpha, c, F0=1.0, sample_number=256):
-        self.B_coupling = Bc
+
+    def __init__(self, k, alpha, c):
         self.k, self.alpha, self.c = k, alpha, c
-        self.F0 = F0
-        self.sample_number = sample_number
-        self.out_full, self.inp_full = out_full, inp_full
 
-    def external_term(self, tau):
-        f = np.zeros((len(tau), N, 1))
-        f[:, self.inp_full, 0] = self.F0 * np.cos(tau)
-        return f
-
-    def complex_stiffness(self, omega: float, amplitude: np.ndarray):
+    def stiffness(self, omega, amplitude):
         return self.k + 3/4*self.alpha*amplitude**2 + 1j*omega*self.c
 
-    def complex_stiffness_derivative_amplitude(self, omega: float, amplitude: np.ndarray):
+    def derivative_amplitude(self, omega, amplitude):
         return 3/2*self.alpha*amplitude
 
-    def complex_stiffness_derivative_omega(self, omega: float, amplitude: np.ndarray):
+    def derivative_omega(self, omega, amplitude):
         return 1j*self.c
 
 
-class TestbenchJointDuffingTable(FBS_SystemComplexStiffnessExperimental):
-    """Testbench joint whose complex stiffness comes from a table
-    (omega_grid [rad/s], amplitude_grid per DoF, K_table), diagonal on all six VP DoFs."""
-
-    def __init__(self, omega_grid, amplitude_grid, K_table, F0=1.0, sample_number=256):
-        super().__init__(omega_grid, amplitude_grid, K_table)   # stores, checks, builds the splines
-        self.B_coupling = Bc
-        self.F0 = F0
-        self.sample_number = sample_number
-        self.out_full, self.inp_full = out_full, inp_full
-
-    def external_term(self, tau):
-        f = np.zeros((len(tau), N, 1))
-        f[:, self.inp_full, 0] = self.F0 * np.cos(tau)
-        return f
-
-
-class TestbenchJointDuffingAFT(FBS_System):
+class DuffingLaw(TimeDomainLaw):
     """f = k q + alpha q^3 + c qdot, diagonal on all six VP DoFs (for the AFT comparison)."""
-    def __init__(self, k, alpha, c, F0=1.0, sample_number=256):
-        self.B_coupling = Bc
+
+    def __init__(self, k, alpha, c):
         self.k, self.alpha, self.c = k, alpha, c
-        self.F0 = F0
-        self.sample_number = sample_number
-        self.out_full, self.inp_full = out_full, inp_full
 
-    def external_term(self, tau):
-        f = np.zeros((len(tau), N, 1))
-        f[:, self.inp_full, 0] = self.F0 * np.cos(tau)
-        return f
+    def force(self, q, qdot, tau):
+        return self.k * q + self.alpha * q ** 3 + self.c * qdot
 
-    def interface_force(self, u_rel, u_rel_dot, tau):
-        return self.k * u_rel + self.alpha * u_rel ** 3 + self.c * u_rel_dot
+    def jacobian_q(self, q, qdot, tau):
+        return (self.k + 3 * self.alpha * q ** 2) * np.eye(N_IF)
 
-    def jacobian_interface_force(self, u_rel, u_rel_dot, tau):
-        return (self.k + 3 * self.alpha * u_rel ** 2) * np.eye(N_IF)
-
-    def jacobian_interface_force_qdot(self, u_rel, u_rel_dot, tau):
+    def jacobian_qdot(self, q, qdot, tau):
         return self.c * np.eye(N_IF) * np.ones((len(tau), 1, 1))    # (Nt, 6, 6)

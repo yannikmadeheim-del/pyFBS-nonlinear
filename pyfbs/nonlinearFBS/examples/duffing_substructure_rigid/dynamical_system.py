@@ -10,7 +10,7 @@ acts on A0.
 import numpy as np
 from scipy.linalg import eigh
 
-from pyfbs.nonlinearFBS import AmplitudeFRFProvider, BlockDiagonalFRF, FBSSetup, NumericalFRF
+from pyfbs.nonlinearFBS import AmplitudeFRFProvider, HarmonicForce, Interface, NumericalFRF, Substructures
 
 
 class DuffingFRF(AmplitudeFRFProvider):
@@ -39,6 +39,14 @@ class DuffingFRF(AmplitudeFRFProvider):
         return self.M.shape[0]
 
     @property
+    def n_dofs_out(self) -> int:
+        return self.n_dofs
+
+    @property
+    def n_dofs_in(self) -> int:
+        return self.n_dofs
+
+    @property
     def control_dof(self) -> int:
         return self._control_dof
 
@@ -47,18 +55,18 @@ class DuffingFRF(AmplitudeFRFProvider):
         Z[self._control_dof, self._control_dof] += 0.75 * self.alpha * amplitude ** 2
         return np.linalg.inv(Z)
 
-    def compute_FRF(self, omega, amplitude, harmonics, out_dofs, in_dofs):
-        self._check_first_harmonic(harmonics)
+    def frf(self, omega, harmonics, out_dofs, in_dofs, amplitude=None):
+        self.check_first_harmonic(harmonics)
         return self._admittance(omega, amplitude)[np.ix_(out_dofs, in_dofs)][None]
 
-    def compute_FRF_derivative(self, omega, amplitude, harmonics, out_dofs, in_dofs, Y_cache):
-        self._check_first_harmonic(harmonics)
+    def dfrf_domega(self, omega, harmonics, out_dofs, in_dofs, amplitude=None):
+        self.check_first_harmonic(harmonics)
         Y = self._admittance(omega, amplitude)
         dZ = -2.0 * omega * self.M + 1j * self.C                        # dY/domega = -Y dZ/domega Y
         return (-Y @ dZ @ Y)[np.ix_(out_dofs, in_dofs)][None]
 
-    def compute_FRF_derivative_amplitude(self, omega, amplitude, harmonics, out_dofs, in_dofs):
-        self._check_first_harmonic(harmonics)
+    def dfrf_damplitude(self, omega, harmonics, out_dofs, in_dofs, amplitude):
+        self.check_first_harmonic(harmonics)
         Y = self._admittance(omega, amplitude)
         column, row = Y[:, [self._control_dof]], Y[[self._control_dof], :]
         return (-1.5 * self.alpha * amplitude * column @ row)[np.ix_(out_dofs, in_dofs)][None]
@@ -73,29 +81,30 @@ def chain(n, m, k):
     return M, K
 
 
-class RigidDuffingCoupling(FBSSetup):
-    def __init__(self, m=1.0, k=1.0e4, alpha=5.0e8, beta=2.0e-5, zeta_B=0.02, F0=1.0, sample_number=64):
-        super().__init__()
+class RigidDuffingCoupling:
+    """Parameters, substructures and interface of the example."""
+
+    def __init__(self, m=1.0, k=1.0e4, alpha=5.0e8, beta=2.0e-5, zeta_B=0.02, F0=1.0):
         self.M_A, self.K_A = chain(3, m, k)
         self.C_A = beta * self.K_A                                   # stiffness-proportional damping
         M_B, K_B = chain(3, 0.5 * m, 2.0 * k)
         eigenvalues, self.phi_B = eigh(K_B, M_B)                     # mass-normalized modes
         self.omega_B = np.sqrt(eigenvalues)
-        self.alpha, self.zeta_B = alpha, zeta_B
+        self.alpha, self.zeta_B, self.F0 = alpha, zeta_B, F0
 
-        self.B_coupling = np.zeros((2, 6))                           # DoFs: A0 A1 A2 | B0 B1 B2
-        self.B_coupling[0, 1], self.B_coupling[0, 3] = 1.0, -1.0     # A1 - B0
-        self.B_coupling[1, 2], self.B_coupling[1, 5] = 1.0, -1.0     # A2 - B2
-        self.F = np.zeros(6)
-        self.F[0] = F0                                               # excitation on A0
-        self.sample_number = sample_number
+        self.B = np.zeros((2, 6))                                    # DoFs: A0 A1 A2 | B0 B1 B2
+        self.B[0, 1], self.B[0, 3] = 1.0, -1.0                       # A1 - B0
+        self.B[1, 2], self.B[1, 5] = 1.0, -1.0                       # A2 - B2
         self.omega_ref = float(np.sqrt(eigh(self.K_A, self.M_A, eigvals_only=True)[0]))
 
-    def external_term(self, tau):
-        return self.F[None, :, None] * np.cos(tau)[:, None, None]
+    def substructures(self, alpha=None):
+        """A as amplitude-dependent DuffingFRF (control DoF A0), B linear, excitation on A0;
+        alpha=0 gives the linear system."""
+        return Substructures(
+            [DuffingFRF(self.M_A, self.C_A, self.K_A, self.alpha if alpha is None else alpha, control_dof=0),
+             NumericalFRF.from_modal(self.omega_B, self.phi_B, self.zeta_B)],
+            excitation=HarmonicForce(dofs=[0], amplitude=self.F0))
 
-    def provider(self, alpha=None):
-        """A as amplitude-dependent DuffingFRF (control DoF A0), B linear; alpha=0 gives the linear system."""
-        return BlockDiagonalFRF([
-            DuffingFRF(self.M_A, self.C_A, self.K_A, self.alpha if alpha is None else alpha, control_dof=0),
-            NumericalFRF.from_modal(self.omega_B, self.phi_B, self.zeta_B)])
+    def interface(self):
+        """Both pairs rigid: no joint law."""
+        return Interface(self.B, rigid_pairs=[0, 1])

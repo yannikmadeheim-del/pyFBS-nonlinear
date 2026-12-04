@@ -17,7 +17,8 @@ import numpy as np
 import pandas as pd
 
 import pyfbs
-from pyfbs.nonlinearFBS import FBS_SystemComplexStiffnessExperimental, ModalVPFRF
+from pyfbs.nonlinearFBS import (ComplexStiffnessJoint, ComplexStiffnessTable, HarmonicForce, Interface,
+                                NumericalFRF)
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE.parent / "Industrial_Application" / "Subframe_Control_Arm"
@@ -63,9 +64,9 @@ N_in  = n_in_SF + n_in_CA                                         # 30
 # modal sum with the VPT folded into the mode shapes: exact at every frequency, which the
 # rigid-body poles below 5 Hz and the Subframe mode at 182 Hz need (a spline over the
 # 1 Hz FRF grid is off by more than 100 % there)
-provider = ModalVPFRF.from_substructures([(MK_SF, vpt_SF, chn_SF, imp_SF),
-                                          (MK_CA, vpt_CA, chn_CA, imp_CA)],
-                                         modal_damping=modal_damping)
+provider = NumericalFRF.from_substructures([(MK_SF, vpt_SF, chn_SF, imp_SF),
+                                            (MK_CA, vpt_CA, chn_CA, imp_CA)],
+                                           modal_damping=modal_damping)
 
 # --- Coupling --------------------------------------------------------------------
 # VPT DoFs sorted by grouping: Subframe [VP1 (0:6) | VP2 (6:12) | output sensors (12:21)],
@@ -191,22 +192,12 @@ def flat_table(K, freq_table):
     return 2 * np.pi * freq_table, amplitude_grid, np.repeat(K[:, None, :], N_LEVELS, axis=1)
 
 
-class Subframe_ControlArmStiffnessMap(FBS_SystemComplexStiffnessExperimental):
-    """Both bushings as a tabulated complex stiffness k*_j(omega, a_j), diagonal on all
+def excitation(F0, F_dir=(0.0, 1.0, 0.0)):
+    """F0 cos(omega t) along F_dir (global axes, unit length) at VP10 of the ControlArm."""
+    return HarmonicForce(dofs=inp_vp + np.arange(3), amplitude=F0 * np.asarray(F_dir, float))
+
+
+def interface(stiffness_table):
+    """Both bushings as one tabulated complex stiffness k*_j(omega, a_j), diagonal on all
     12 interface DoFs (see stiffness_map for the table layout)."""
-
-    def __init__(self, omega_grid, amplitude_grid, K_table, F0=1.0, F_dir=(0.0, 1.0, 0.0),
-                 sample_number=256, omega_ref=1.0):
-        super().__init__(omega_grid, amplitude_grid, K_table)   # stores, checks, builds the splines
-        self.B_coupling = Bc
-        self.B_coupling_f = Bf
-        self.sample_number = sample_number
-        self.omega_ref = omega_ref      # free-free: not the first eigenfrequency (~0 Hz)
-        self.out_full = out_full
-        self.F0 = F0
-        self.F_dir = np.asarray(F_dir, float)   # (fx, fy, fz) of the VP force, unit length
-
-    def external_term(self, tau):
-        f = np.zeros((len(tau), N_in, 1))      # forces live in the input space
-        f[:, inp_vp:inp_vp + 3, 0] = self.F0 * self.F_dir * np.cos(tau)[:, None]
-        return f
+    return Interface(Bc, B_f=Bf, joints=[ComplexStiffnessJoint(ComplexStiffnessTable(*stiffness_table))])

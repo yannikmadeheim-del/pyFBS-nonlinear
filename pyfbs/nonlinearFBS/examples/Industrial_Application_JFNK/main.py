@@ -6,24 +6,23 @@ ControlArm, coupled by two bushings with a cubic spring-damper law on the 12 int
 
 AFT with harmonics 1, 3, 5, 7. The same branch is traced with four solver pipelines:
 
-    analytic    NewtonRaphson + TangentPredictorBordered; dense analytic Jacobian, LU solve
-    JFNK        NewtonKrylov + TangentPredictorKrylov; GMRES, J*v by forward differences
-                of the residual, no preconditioner
+    analytic    Analytic Jacobian: dense LU solves in the corrector and the tangent predictor
+    JFNK        JacobianFree: GMRES, J*v by forward differences of the residual, no
+                preconditioner; the tangent predictor solves its bordered system by GMRES too
     JFNK DFP    as JFNK, with GMRES right-preconditioned by the full Jacobian (finite
                 differences of the residual, LU). The preconditioner is reused along the
-                branch and rebuilt when GMRES needs more than zeta = 4 times the iterations
+                branch and rebuilt when GMRES needs more than zeta = 3 times the iterations
                 of the first solve after the last build (delayed frequency preconditioner)
-    JFNK secant NewtonKrylov + SecantPredictor; corrector as JFNK, the predictor steps along
-                the secant through the last two solution points
+    JFNK secant corrector as JFNK; the SecantPredictor steps along the secant through the
+                last two solution points
 
 Result: scaled first-harmonic response at one sensor channel, and a table of solution
-points, Newton iterations, Krylov iterations (JFNK corrector only) and run time per pipeline.
-Units as in the FE model: mm, N, rad.
+points, Newton iterations, Krylov iterations (JFNK corrector only), residual evaluations and
+run time per pipeline. Units as in the FE model: mm, N, rad.
 """
 
 import sys
 from pathlib import Path
-from time import perf_counter
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -32,34 +31,32 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "Industrial_Application_StiffnessMap"))
 import dynamical_system as ds
 from pyfbs.nonlinearFBS import (
-    Fourier, FourierOmegaPoint, FBSProblem, FBS_System, ModalVPFRF, AFT,
-    HarmonicBalanceMethod, ArcLengthParameterization,
-    NewtonRaphson, TangentPredictorBordered,
-    NewtonKrylov, TangentPredictorKrylov, SecantPredictor,
-    FiniteDifferenceJVP, IdentityPreconditioner, FullJacobianPreconditioner, ScipyGMRES,
+    NumericalFRF, Substructures, Interface, AFTJoint, TimeDomainLaw, FBSProblem,
+    Solver, NewtonSettings, StepLengthControl, TangentPredictor, SecantPredictor,
+    Analytic, JacobianFree, FiniteDifferenceJVP, IdentityPreconditioner, FullJacobianPreconditioner,
+    ScipyGMRES,
 )
 
 # --- Parameters ---------------------------------------------------------------
 F_LO, F_HI = 5.0, 200.0              # continuation window [Hz]
-SAMPLE_NUMBER = 37
+N_T = 37                             # time samples per period
 MODAL_DAMPING = 0.01
 F0 = 10.0                            # excitation amplitude [N]
 F_DIR = (0.0, 1.0, 0.0)              # VP force direction, global axes, unit length
 OUT_CHANNEL = "Subframe Sensor middle y"
 HARMONICS = [1,3,5,7]
 
-# corrector, predictor and extra corrector settings of each pipeline
-JFNK_KWARGS = {"jacobian_vector_product": FiniteDifferenceJVP(),
-               "preconditioner": IdentityPreconditioner(),
-               "krylov_solver": ScipyGMRES(relative_tolerance=1e-6)}
+
+def jacobian_free(preconditioner):
+    return JacobianFree(FiniteDifferenceJVP(), preconditioner, ScipyGMRES(relative_tolerance=1e-6))
+
+
+# Jacobian choice and predictor of each pipeline
 PIPELINES = {
-    "analytic": dict(corrector=NewtonRaphson, predictor=TangentPredictorBordered, solver_kwargs={}),
-    "JFNK": dict(corrector=NewtonKrylov, predictor=TangentPredictorKrylov, solver_kwargs=JFNK_KWARGS),
-    "JFNK DFP": dict(corrector=NewtonKrylov, predictor=TangentPredictorKrylov,
-                     solver_kwargs={"jacobian_vector_product": FiniteDifferenceJVP(),
-                                    "preconditioner": FullJacobianPreconditioner(zeta=3.0),
-                                    "krylov_solver": ScipyGMRES(relative_tolerance=1e-6)}),
-    "JFNK secant": dict(corrector=NewtonKrylov, predictor=SecantPredictor, solver_kwargs=JFNK_KWARGS),
+    "analytic": dict(jacobian=Analytic(), predictor=TangentPredictor()),
+    "JFNK": dict(jacobian=jacobian_free(IdentityPreconditioner()), predictor=TangentPredictor()),
+    "JFNK DFP": dict(jacobian=jacobian_free(FullJacobianPreconditioner(zeta=3.0)), predictor=TangentPredictor()),
+    "JFNK secant": dict(jacobian=jacobian_free(IdentityPreconditioner()), predictor=SecantPredictor()),
 }
 STYLES = {"analytic": dict(color="k", lw=2.0), "JFNK": dict(color="C3", ls="--"),
           "JFNK DFP": dict(color="C2", ls="-."), "JFNK secant": dict(color="C0", ls=":")}
@@ -76,34 +73,25 @@ ALPHA = per_dof(-5.0, -5e5)          # N/mm^3, N*mm/rad^3
 w_lo, w_hi = 2 * np.pi * F_LO, 2 * np.pi * F_HI
 
 
-class CubicBushing(FBS_System):
-    """Time-domain law f = k u + c v + alpha u^3 on the interface of ds."""
+class CubicBushing(TimeDomainLaw):
+    """Time-domain law f = k u + c v + alpha u^3."""
 
-    def __init__(self):
-        self.B_coupling = ds.Bc
-        self.B_coupling_f = ds.Bf
-        self.sample_number = SAMPLE_NUMBER
-        self.omega_ref = 1.0
+    def force(self, q, qdot, tau):
+        return K[:, None] * q + C[:, None] * qdot + ALPHA[:, None] * q ** 3
 
-    def external_term(self, tau):
-        f = np.zeros((len(tau), ds.N_in, 1))
-        f[:, ds.inp_vp:ds.inp_vp + 3, 0] = F0 * np.asarray(F_DIR) * np.cos(tau)[:, None]
-        return f
+    def jacobian_q(self, q, qdot, tau):
+        return (K + 3 * ALPHA * q[:, :, 0] ** 2)[:, :, None] * np.eye(ds.N_IF)
 
-    def interface_force(self, u_rel, u_rel_dot, tau):
-        return K[:, None] * u_rel + C[:, None] * u_rel_dot + ALPHA[:, None] * u_rel ** 3
-
-    def jacobian_interface_force(self, u_rel, u_rel_dot, tau):
-        return (K + 3 * ALPHA * u_rel[:, :, 0] ** 2)[:, :, None] * np.eye(ds.N_IF)
-
-    def jacobian_interface_force_qdot(self, u_rel, u_rel_dot, tau):
+    def jacobian_qdot(self, q, qdot, tau):
         return np.broadcast_to(np.diag(C), (len(tau), ds.N_IF, ds.N_IF))
 
 
-# --- System and solver --------------------------------------------------------
-provider = ModalVPFRF.from_substructures([(ds.MK_SF, ds.vpt_SF, ds.chn_SF, ds.imp_SF),
-                                          (ds.MK_CA, ds.vpt_CA, ds.chn_CA, ds.imp_CA)],
-                                         modal_damping=MODAL_DAMPING)
+# --- Problem ------------------------------------------------------------------
+provider = NumericalFRF.from_substructures([(ds.MK_SF, ds.vpt_SF, ds.chn_SF, ds.imp_SF),
+                                            (ds.MK_CA, ds.vpt_CA, ds.chn_CA, ds.imp_CA)],
+                                           modal_damping=MODAL_DAMPING)
+problem = FBSProblem(Substructures(provider, excitation=ds.excitation(F0, F_DIR)),
+                     Interface(ds.Bc, B_f=ds.Bf, joints=[AFTJoint(CubicBushing())]))
 row = list(ds.channel_names).index(OUT_CHANNEL)
 
 
@@ -111,53 +99,30 @@ def solve(pipeline):
     """Upward sweep from w_lo to w_hi.
 
     :param pipeline: key of PIPELINES
-    :return: f [Hz], scaled first-harmonic response |U| / F0 at OUT_CHANNEL, solution set
+    :return: f [Hz], scaled first-harmonic response |U| / F0 at OUT_CHANNEL, branch
     """
-    settings = PIPELINES[pipeline]
-    HarmonicBalanceMethod.update_dependencies(HARMONICS, SAMPLE_NUMBER)   # before FBSProblem
-    problem = FBSProblem(CubicBushing(), provider, AFT())
-    solver = HarmonicBalanceMethod(harmonics=HARMONICS, freq_domain_ode=problem,
-                                   corrector_solver=settings["corrector"],
-                                   corrector_parameterization=ArcLengthParameterization,
-                                   predictor=settings["predictor"])
-
-    # reference direction omega = +1: sweep upward
-    ig = FourierOmegaPoint.zero_amplitude(dimension=ds.N_IF, omega=w_lo)
-    rd = FourierOmegaPoint.new_from_first_harmonic(np.zeros((ds.N_IF, 1), complex), omega=1.0)
-
-    ss = solver.solve_and_continue(
-        initial_guess=ig, initial_reference_direction=rd,
-        maximum_number_of_solutions=50000,
-        angular_frequency_range=[w_lo, w_hi],
-        solver_kwargs={"maximum_iterations": 200, "absolute_tolerance": 1e-8,
-                       **settings["solver_kwargs"]},
-        step_length_adaptation_kwargs={"base": 2.0, "initial_step_length": 0.01,
-                                       "maximum_step_length": 5.0,
-                                       "minimum_step_length": 1e-6,
-                                       "goal_number_of_iterations": 3},
-        jacobian_update_frequency=1)
-
-    # compute_full_response recovers all channels from the interface gap (Newton unknown)
-    i_h1 = [int(h) for h in Fourier.harmonics].index(1)
-    u1 = np.array([problem.compute_full_response(four, w).coefficients[i_h1, row, 0]
-                   for four, w in zip(ss.fourier, ss.omega)]) * 2.0 / Fourier.number_of_time_samples
-    return np.asarray(ss.omega) / (2 * np.pi), np.abs(u1) / F0, ss
+    solver = Solver(harmonics=HARMONICS, n_time_samples=N_T, **PIPELINES[pipeline],
+                    newton=NewtonSettings(maximum_iterations=200, tolerance=1e-8, jacobian_update_frequency=1),
+                    step=StepLengthControl(initial=0.01, minimum=1e-6, maximum=5.0, target_iterations=3))
+    branch = solver.continuation(problem, omega_range=(w_lo, w_hi), start="zero", direction=+1,
+                                 maximum_points=50000)
+    U = branch.response(dofs=[row], harmonic=1)[:, 0]
+    return branch.omega / (2 * np.pi), np.abs(U) / F0, branch
 
 
 curves, statistics = {}, []
 for pipeline in PIPELINES:
     print(f"\n--- AFT, harmonics {HARMONICS}, {pipeline} ---")
-    start = perf_counter()
-    f, U, ss = solve(pipeline)
-    krylov = [k for k in ss.krylov_iterations if k is not None]
-    statistics.append((pipeline, len(ss), sum(ss.iterations), sum(krylov) if krylov else None,
-                       perf_counter() - start))
+    f, U, branch = solve(pipeline)
+    krylov = [k for k in branch.krylov_iterations if k is not None]
+    statistics.append((pipeline, len(branch), sum(branch.iterations), sum(krylov) if krylov else None,
+                       sum(branch.residual_evaluations), branch.time))
     curves[pipeline] = (f, U)
 
-print(f"\n{'pipeline':<12}{'points':>8}{'Newton it.':>12}{'Krylov it.':>12}{'time [s]':>10}")
-for pipeline, points, newton, krylov, seconds in statistics:
+print(f"\n{'pipeline':<12}{'points':>8}{'Newton it.':>12}{'Krylov it.':>12}{'residuals':>11}{'time [s]':>10}")
+for pipeline, points, newton, krylov, residuals, seconds in statistics:
     krylov = "-" if krylov is None else f"{krylov:d}"
-    print(f"{pipeline:<12}{points:>8d}{newton:>12d}{krylov:>12}{seconds:>10.1f}")
+    print(f"{pipeline:<12}{points:>8d}{newton:>12d}{krylov:>12}{residuals:>11d}{seconds:>10.1f}")
 
 # --- Plot ---------------------------------------------------------------------
 # continuation order, not sorted: a nonlinear response can fold over

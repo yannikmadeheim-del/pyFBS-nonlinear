@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 import pyfbs
-from pyfbs.nonlinearFBS import FBS_System
+from pyfbs.nonlinearFBS import TimeDomainLaw
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "Subframe_Control_Arm"
@@ -116,47 +116,33 @@ def bushing_parameters_from_si(k_trans, k_rot, c_trans, c_rot,
                 beta=per_dof(beta_trans / M_TO_MM**3, beta_rot * M_TO_MM))
 
 
-class Subframe_ControlArm(FBS_System):
+class BushingLaw(TimeDomainLaw):
     """Diagonal bushing law on all 12 interface DoFs:
 
         f = k u + c v + alpha u^3 + beta v^3
 
     k, c, alpha, beta: scalar or (12,), ordered [bushing 1 ux uy uz rx ry rz, bushing 2 ...].
     """
-    is_real_valued = True
 
-    def __init__(self, k, c, alpha=0.0, beta=0.0, F0=1.0, F_dir=(0.0, 1.0, 0.0),
-                 sample_number=256, omega_ref=1.0):
-        self.B_coupling = Bc
-        self.B_coupling_f = Bf
-        self.sample_number = sample_number
-        self.omega_ref = omega_ref      # free-free: not the first eigenfrequency (~0 Hz)
-        self.out_full = out_full
-        self.F0 = F0
-        self.F_dir = np.asarray(F_dir, float)   # (fx, fy, fz) of the VP force, unit length
+    def __init__(self, k, c, alpha=0.0, beta=0.0):
         self.k = np.broadcast_to(np.asarray(k, float), (N_IF,)).copy()
         self.c = np.broadcast_to(np.asarray(c, float), (N_IF,)).copy()
         self.alpha = np.broadcast_to(np.asarray(alpha, float), (N_IF,)).copy()
         self.beta = np.broadcast_to(np.asarray(beta, float), (N_IF,)).copy()
 
-    def external_term(self, tau):
-        f = np.zeros((len(tau), N_in, 1))      # forces live in the input space
-        f[:, inp_vp:inp_vp + 3, 0] = self.F0 * self.F_dir * np.cos(tau)[:, None]
-        return f
-
-    # u_rel_dot is already the physical velocity
-    def interface_force(self, u_rel, u_rel_dot, tau):
-        u, v = u_rel[:, :, 0], u_rel_dot[:, :, 0]
+    # qdot is the physical velocity
+    def force(self, q, qdot, tau):
+        u, v = q[:, :, 0], qdot[:, :, 0]
         f = np.zeros((len(tau), N_IF, 1))
         f[:, :, 0] = self.k * u + self.c * v + self.alpha * u ** 3 + self.beta * v ** 3
         return f
 
-    def jacobian_interface_force(self, u_rel, u_rel_dot, tau):
+    def jacobian_q(self, q, qdot, tau):
         J = np.zeros((len(tau), N_IF, N_IF))
-        J[:, np.arange(N_IF), np.arange(N_IF)] = self.k + 3 * self.alpha * u_rel[:, :, 0] ** 2
+        J[:, np.arange(N_IF), np.arange(N_IF)] = self.k + 3 * self.alpha * q[:, :, 0] ** 2
         return J
 
-    def jacobian_interface_force_qdot(self, u_rel, u_rel_dot, tau):
+    def jacobian_qdot(self, q, qdot, tau):
         J = np.zeros((len(tau), N_IF, N_IF))
-        J[:, np.arange(N_IF), np.arange(N_IF)] = self.c + 3 * self.beta * u_rel_dot[:, :, 0] ** 2
+        J[:, np.arange(N_IF), np.arange(N_IF)] = self.c + 3 * self.beta * qdot[:, :, 0] ** 2
         return J

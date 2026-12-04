@@ -1,6 +1,6 @@
 """Jacobian-free Newton-Krylov: finite-difference Jacobian-vector products, the GMRES
-wrapper, the NewtonKrylov corrector and the two Jacobian-free predictors, each against
-its dense counterpart.
+wrapper, the NewtonKrylov corrector, the preconditioners and the predictors, each
+against its dense counterpart.
 
 Self-contained: random modal data through NumericalFRF and a diagonal cubic
 spring-damper law, whose analytic Jacobians are the reference.
@@ -9,12 +9,13 @@ import numpy as np
 import pytest
 
 from pyfbs.nonlinearFBS import (
-    AFT, FBSProblem, FBS_System, Fourier, FourierOmegaPoint,
-    HarmonicBalanceMethod, NumericalFRF,
-    NewtonRaphson, NewtonKrylov,
-    TangentPredictorBordered, TangentPredictorKrylov, SecantPredictor,
-    FiniteDifferenceJVP, ScipyGMRES, ForwardDifference, CentralDifference,
-    DelayedPreconditioner, FullJacobianPreconditioner,
+    AFTJoint, FBSProblem, HarmonicForce, Interface, NumericalFRF, Substructures, TimeDomainLaw,
+)
+from pyfbs.nonlinearFBS.solver.newton import NewtonKrylov, NewtonRaphson
+from pyfbs.nonlinearFBS.solver.predictor import Linearization, SecantPredictor, TangentPredictor
+from pyfbs.nonlinearFBS.solver.jacobian import (
+    CentralDifference, DelayedPreconditioner, FiniteDifferenceJVP, ForwardDifference,
+    FullJacobianPreconditioner, IdentityPreconditioner, ScipyGMRES,
 )
 
 SAMPLE_NUMBER = 64
@@ -24,56 +25,52 @@ AMPLITUDE = 1.0e-3            # physical amplitude scale of the random test poin
 HARMONICS = np.array([1, 3])
 
 
-class _CubicJoint(FBS_System):
-    """Diagonal law f = k q + alpha q^3 + c qdot + beta qdot^3 between two
-    random modal substructures; at AMPLITUDE and OMEGA all four terms are of
-    comparable size."""
+class _CubicLaw(TimeDomainLaw):
+    """Diagonal law f = k q + alpha q^3 + c qdot + beta qdot^3; at AMPLITUDE and OMEGA
+    all four terms are of comparable size."""
 
-    def __init__(self, seed=0):
-        rng = np.random.default_rng(seed)
-        n_modes = 6
-        self.angular_eig_freq = np.sort(rng.uniform(40.0, 400.0, n_modes))
-        self.eig_vec = rng.standard_normal((2 * N_INT, n_modes))
-        self.zeta = 0.02
-        self.B_coupling = np.hstack([np.eye(N_INT), -np.eye(N_INT)])   # q_rel = u_A - u_B
-        self.sample_number = SAMPLE_NUMBER
-        self.omega_ref = self.angular_eig_freq[0]
-        self.F0 = rng.standard_normal((2 * N_INT,))
-        self.k, self.alpha, self.c, self.beta = 1.0e3, 1.0e9, 0.5, 10.0
+    def __init__(self, k=1.0e3, alpha=1.0e9, c=0.5, beta=10.0):
+        self.k, self.alpha, self.c, self.beta = k, alpha, c, beta
 
-    def external_term(self, tau):
-        return self.F0[None, :, None] * np.cos(tau)[:, None, None]
+    def force(self, q, qdot, tau):
+        return self.k * q + self.alpha * q ** 3 + self.c * qdot + self.beta * qdot ** 3
 
-    def interface_force(self, u_rel, udot_rel, tau):
-        return (self.k * u_rel + self.alpha * u_rel ** 3
-                + self.c * udot_rel + self.beta * udot_rel ** 3)
+    def jacobian_q(self, q, qdot, tau):
+        return (self.k + 3.0 * self.alpha * q[:, :, 0][:, :, None] ** 2) * np.eye(q.shape[1])
 
-    def jacobian_interface_force(self, u_rel, udot_rel, tau):
-        return (self.k + 3.0 * self.alpha * u_rel[:, :, 0][:, :, None] ** 2) * np.eye(N_INT)
-
-    def jacobian_interface_force_qdot(self, u_rel, udot_rel, tau):
-        return (self.c + 3.0 * self.beta * udot_rel[:, :, 0][:, :, None] ** 2) * np.eye(N_INT)
+    def jacobian_qdot(self, q, qdot, tau):
+        return (self.c + 3.0 * self.beta * qdot[:, :, 0][:, :, None] ** 2) * np.eye(q.shape[1])
 
 
-def _build(harmonics=HARMONICS):
-    system = _CubicJoint()
-    HarmonicBalanceMethod.update_dependencies(harmonics, system.sample_number)
-    provider = NumericalFRF.from_modal(system.angular_eig_freq, system.eig_vec, system.zeta)
-    return FBSProblem(system, provider, AFT())
-
-
-def _coefficients(seed=11):
-    """Random coefficients of physical size AMPLITUDE. Build AFTER the problem:
-    Fourier's class tables must already be sized."""
+def _build(harmonics=HARMONICS, seed=0):
+    """Two random modal substructures coupled on N_INT DoFs (q_rel = u_A - u_B)."""
     rng = np.random.default_rng(seed)
-    shape = (Fourier.number_of_harmonics, N_INT, 1)
-    scale = 0.5 * Fourier.number_of_time_samples * AMPLITUDE
-    return scale * (rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
+    n_modes = 6
+    omega_r = np.sort(rng.uniform(40.0, 400.0, n_modes))
+    modes = rng.standard_normal((2 * N_INT, n_modes))
+    F0 = rng.standard_normal(2 * N_INT)
+    substructures = Substructures(NumericalFRF.from_modal(omega_r, modes, 0.02),
+                                  excitation=HarmonicForce(np.arange(2 * N_INT), F0))
+    interface = Interface(np.hstack([np.eye(N_INT), -np.eye(N_INT)]), joints=[AFTJoint(_CubicLaw())])
+    problem = FBSProblem(substructures, interface)
+    problem.setup(harmonics, SAMPLE_NUMBER)
+    return problem
 
 
-def _point(coefficients, omega=OMEGA):
-    """A FRESH point -- the caches live on the point."""
-    return FourierOmegaPoint(Fourier(coefficients.copy()), omega)
+def _x(problem, factor=1.0, seed=11):
+    """Real vector [X; omega] at OMEGA with random coefficients of physical size AMPLITUDE."""
+    rng = np.random.default_rng(seed)
+    shape = (problem.Nh, N_INT, 1)
+    Q = factor * 0.5 * SAMPLE_NUMBER * AMPLITUDE * (rng.standard_normal(shape)
+                                                     + 1j * rng.standard_normal(shape))
+    return problem.pack(problem.state(OMEGA, Q_rel=Q))
+
+
+def _at_fixed_omega(problem, x):
+    """R as a function of X alone (omega frozen at its value in x), and X: what the
+    Jacobian-free corrector differentiates at fixed frequency."""
+    omega = x[-1:]
+    return (lambda X: problem.residual(np.vstack((X, omega)))), x[:-1]
 
 
 def _rel(a, b):
@@ -85,40 +82,39 @@ def _rel(a, b):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("scheme", [ForwardDifference, CentralDifference])
-def test_jvp_coefficient_direction(scheme):
+def test_jvp_unknowns_direction(scheme):
     problem = _build()
-    x = _point(_coefficients())
-    residual = problem.compute_residue_RI(x)
-    J = problem.compute_jacobian_of_residue_RI(x)
+    x = _x(problem)
+    residual = problem.residual(x)
+    J = problem.jacobian(x)
     v = np.random.default_rng(1).standard_normal((len(residual), 1))
 
     jvp = FiniteDifferenceJVP(scheme=scheme())
-    jvp.store_parameters(problem.compute_residue_RI, x, residual)
+    jvp.store_parameters(*_at_fixed_omega(problem, x), residual)
     assert _rel(jvp.evaluate_JVP(v), J @ v) < 1e-6
 
 
 def test_jvp_with_omega():
     """A direction of length n+1 also perturbs omega, so dR/domega is included."""
     problem = _build()
-    x = _point(_coefficients())
-    residual = problem.compute_residue_RI(x)
-    J = np.hstack((problem.compute_jacobian_of_residue_RI(x),
-                   problem.compute_derivative_wrt_omega_RI(x)))
+    x = _x(problem)
+    residual = problem.residual(x)
+    J = np.hstack((problem.jacobian(x), problem.dR_domega(x)))
     n = len(residual)
     scale = np.vstack((np.full((n, 1), AMPLITUDE), [[OMEGA]]))
     v = scale * np.random.default_rng(2).standard_normal((n + 1, 1))
 
     jvp = FiniteDifferenceJVP()
-    jvp.store_parameters(problem.compute_residue_RI, x, residual, scale)
+    jvp.store_parameters(problem.residual, x, residual, scale)
     assert _rel(jvp.evaluate_JVP(v), J @ v) < 1e-6
 
 
 def test_jvp_zero_direction():
     problem = _build()
-    x = _point(_coefficients())
-    residual = problem.compute_residue_RI(x)
+    x = _x(problem)
+    residual = problem.residual(x)
     jvp = FiniteDifferenceJVP()
-    jvp.store_parameters(problem.compute_residue_RI, x, residual)
+    jvp.store_parameters(*_at_fixed_omega(problem, x), residual)
     result = jvp.evaluate_JVP(np.zeros((len(residual), 1)))
     assert result.shape == (len(residual), 1)
     assert np.all(result == 0.0)
@@ -154,23 +150,37 @@ def test_gmres_iteration_cap():
 # Corrector
 # ---------------------------------------------------------------------------
 
+def _krylov(problem, preconditioner=None, column_scale=None):
+    return NewtonKrylov(problem.residual, 30, 1e-9, FiniteDifferenceJVP(),
+                        IdentityPreconditioner() if preconditioner is None else preconditioner,
+                        ScipyGMRES(), column_scale=column_scale)
+
+
 @pytest.mark.parametrize("scaled", [False, True])
 def test_newton_krylov_matches_newton_raphson(scaled):
+    """At fixed frequency both work on [X; omega] and leave omega unchanged."""
     problem = _build()
-    coefficients = 0.1 * _coefficients()
-    n = problem.real_dimension
+    x0 = _x(problem, factor=0.1)
+    n = problem.n_unknowns
     column_scale = np.full((n, 1), 10.0) if scaled else None
 
-    raphson = NewtonRaphson(problem.compute_residue_RI, problem.compute_jacobian_of_residue_RI,
-                            30, 1e-9)
-    krylov = NewtonKrylov(problem.compute_residue_RI, None, 30, 1e-9, column_scale=column_scale)
-    x_r, _, success_r, _ = raphson.solve(_point(coefficients), return_jacobian=True)
-    x_k, _, success_k, jacobian_k = krylov.solve(_point(coefficients), return_jacobian=True)
+    raphson = NewtonRaphson(problem.residual, problem.jacobian, 30, 1e-9).solve(x0)
+    krylov = _krylov(problem, column_scale=column_scale).solve(x0)
 
-    assert success_r and success_k
-    assert _rel(np.asarray(x_k.fourier), np.asarray(x_r.fourier)) < 1e-6
-    assert jacobian_k is krylov.jvp                 # the linearized JVP object, not a matrix
-    assert all(0 < k <= n for k in krylov.krylov_iter)
+    assert raphson.converged and krylov.converged
+    assert krylov.x[-1, 0] == raphson.x[-1, 0] == OMEGA
+    assert _rel(krylov.x[:-1], raphson.x[:-1]) < 1e-6
+    assert krylov.jacobian is None                     # no matrix is ever formed
+    assert 0 < krylov.krylov_iterations <= n * krylov.iterations
+
+
+def test_newton_reports_non_finite_residual():
+    problem = _build()
+    x0 = _x(problem)
+    x0[0, 0] = np.nan
+    result = NewtonRaphson(problem.residual, problem.jacobian, 30, 1e-9).solve(x0)
+    assert not result.converged
+    assert "non-finite" in result.message
 
 
 # ---------------------------------------------------------------------------
@@ -182,14 +192,14 @@ def test_full_jacobian_preconditioner(scaled):
     """The finite-difference build matches the analytic Jacobian, and apply_inverse
     returns P^-1 w with P = J D."""
     problem = _build()
-    x = _point(_coefficients())
-    residual = problem.compute_residue_RI(x)
-    J = problem.compute_jacobian_of_residue_RI(x)
+    x = _x(problem)
+    residual = problem.residual(x)
+    J = problem.jacobian(x)
     n = len(residual)
     scale = 10.0 ** np.random.default_rng(6).uniform(-1, 1, (n, 1)) * AMPLITUDE if scaled else None
 
     preconditioner = FullJacobianPreconditioner()
-    preconditioner.update(problem.compute_residue_RI, x, residual, scale)
+    preconditioner.update(*_at_fixed_omega(problem, x), residual, scale)
     assert _rel(preconditioner.matrix, J) < 1e-6
     assert preconditioner.factorizations == 1
     assert preconditioner.build_evaluations == n
@@ -237,18 +247,15 @@ def test_newton_krylov_with_full_jacobian_preconditioner():
     """Rebuilt at every Newton step (zeta = 0), P is the current Jacobian up to the
     finite-difference error, so GMRES needs only a few iterations per step."""
     problem = _build()
-    coefficients = 0.1 * _coefficients()
-    raphson = NewtonRaphson(problem.compute_residue_RI, problem.compute_jacobian_of_residue_RI,
-                            30, 1e-9)
+    x0 = _x(problem, factor=0.1)
+    raphson = NewtonRaphson(problem.residual, problem.jacobian, 30, 1e-9).solve(x0)
     preconditioner = FullJacobianPreconditioner(zeta=0.0)
-    krylov = NewtonKrylov(problem.compute_residue_RI, None, 30, 1e-9, preconditioner=preconditioner)
-    x_r, _, success_r = raphson.solve(_point(coefficients))
-    x_k, _, success_k = krylov.solve(_point(coefficients))
+    krylov = _krylov(problem, preconditioner=preconditioner).solve(x0)
 
-    assert success_r and success_k
-    assert _rel(np.asarray(x_k.fourier), np.asarray(x_r.fourier)) < 1e-6
-    assert preconditioner.factorizations == len(krylov.krylov_iter)
-    assert all(k <= 3 for k in krylov.krylov_iter)
+    assert raphson.converged and krylov.converged
+    assert _rel(krylov.x[:-1], raphson.x[:-1]) < 1e-6
+    assert preconditioner.factorizations == krylov.iterations
+    assert krylov.krylov_iterations <= 3 * krylov.iterations
 
 
 # ---------------------------------------------------------------------------
@@ -256,42 +263,41 @@ def test_newton_krylov_with_full_jacobian_preconditioner():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("scaled", [False, True])
-def test_krylov_tangent_matches_bordered(scaled):
+def test_krylov_tangent_matches_dense(scaled):
     problem = _build()
-    hbm = HarmonicBalanceMethod(HARMONICS, problem, corrector_solver=NewtonKrylov,
-                                predictor=TangentPredictorKrylov)
-    solution, _, success, jvp = hbm.solve_fixed_frequency(
-        _point(0.1 * _coefficients()), maximum_iterations=30, absolute_tolerance=1e-10)
-    assert success
+    solution = NewtonRaphson(problem.residual, problem.jacobian, 30, 1e-10).solve(_x(problem, factor=0.1))
+    assert solution.converged
+    x = solution.x
 
-    n = problem.real_dimension
-    jacobian = np.hstack((problem.compute_jacobian_of_residue_RI(solution),
-                          problem.compute_derivative_wrt_omega_RI(solution)))
+    n = problem.n_unknowns
     reference = np.zeros((n + 1, 1))
     reference[-1] = 1.0
-    dscale = np.r_[np.full(n, 1e-3), 5.0] if scaled else None
+    scale = np.r_[np.full(n, 1e-3), 5.0] if scaled else np.ones(n + 1)
+    residual = problem.residual(x)
 
-    dense = TangentPredictorBordered.compute_predictor_vector(
-        jacobian=jacobian, reference_direction=reference, dscale=dscale)
-    krylov = TangentPredictorKrylov.compute_predictor_vector(
-        jacobian=jvp, reference_direction=reference, dscale=dscale)
+    dense = TangentPredictor().direction(
+        Linearization(x, residual, matrix=np.hstack((problem.jacobian(x), problem.dR_domega(x)))),
+        reference, scale)
+    krylov = TangentPredictor().direction(
+        Linearization(x, residual, function=problem.residual, jvp=FiniteDifferenceJVP()),
+        reference, scale)
     assert _rel(krylov, dense) < 1e-5
+    assert np.isclose(np.linalg.norm(dense / scale.reshape(-1, 1)), 1.0)     # unit length in scaled coordinates
+    assert dense[-1, 0] > 0                                                 # oriented along the reference
 
 
 def test_secant_predictor():
     rng = np.random.default_rng(5)
     n = 7
     reference = rng.standard_normal((n, 1))
-    dscale = 10.0 ** rng.uniform(-3, 3, n)           # 1-D, as passed by core.py
+    scale = 10.0 ** rng.uniform(-3, 3, n)           # 1-D, as the coordinate scaling returns it
 
-    tangent = SecantPredictor.compute_predictor_vector(
-        jacobian=None, reference_direction=reference, dscale=dscale)
-    sigma = dscale.reshape(-1, 1)
+    tangent = SecantPredictor().direction(None, reference, scale)
+    sigma = scale.reshape(-1, 1)
     assert tangent.shape == (n, 1)
     assert np.isclose(np.linalg.norm(tangent / sigma), 1.0)
     alignment = (tangent.T @ reference).item()
     assert np.isclose(abs(alignment), np.linalg.norm(tangent) * np.linalg.norm(reference))   # parallel
     assert alignment > 0                                                                      # same orientation
 
-    assert SecantPredictor.compute_predictor_vector(
-        jacobian=None, reference_direction=np.zeros((n, 1))) is None
+    assert SecantPredictor().direction(None, np.zeros((n, 1)), scale) is None

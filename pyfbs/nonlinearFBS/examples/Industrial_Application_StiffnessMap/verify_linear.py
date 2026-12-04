@@ -18,14 +18,11 @@ import matplotlib.pyplot as plt
 from scipy.interpolate import CubicSpline
 
 import dynamical_system as ds
-from pyfbs.nonlinearFBS import (
-    Fourier, FourierOmegaPoint, FBSProblem, ComplexStiffness,
-    HarmonicBalanceMethod, ArcLengthParameterization, TangentPredictorBordered,
-)
+from pyfbs.nonlinearFBS import FBSProblem, Substructures, Solver, NewtonSettings, StepLengthControl
 
 F_LO, F_HI = 1.2, 196.0              # continuation window [Hz]
-HARMONICS = [1]                      # ComplexStiffness is a first-harmonic law
-SAMPLE_NUMBER = 37
+HARMONICS = [1]                      # the complex stiffness is a first-harmonic law
+N_T = 37                             # time samples per period
 FORCE_LEVELS = [1.0, 100.0]          # excitation amplitudes [N]
 F_DIR = (0.0, 1.0, 0.0)              # VP force direction, global axes, unit length
 
@@ -36,7 +33,9 @@ w_lo, w_hi = 2 * np.pi * F_LO, 2 * np.pi * F_HI
 channels = np.concatenate(list(ds.out_full.values()))
 channel_names = ds.vpt_SF.df_chn.Name.iloc[channels].tolist()
 
-HarmonicBalanceMethod.update_dependencies(HARMONICS, SAMPLE_NUMBER)   # before FBSProblem
+solver = Solver(harmonics=HARMONICS, n_time_samples=N_T,
+                newton=NewtonSettings(maximum_iterations=200, tolerance=1e-8, jacobian_update_frequency=1),
+                step=StepLengthControl(initial=0.01, minimum=1e-6, maximum=1.0, target_iterations=3))
 
 
 def continuation(F0, K):
@@ -46,30 +45,11 @@ def continuation(F0, K):
     :param K: complex stiffness, shape (P, 12)
     :return: omega (N,) [rad/s], first-harmonic channel response (N, 9) [mm]
     """
-    system = ds.Subframe_ControlArmStiffnessMap(*ds.flat_table(K, freq_table),
-                                                F0=F0, F_dir=F_DIR, sample_number=SAMPLE_NUMBER)
-    problem = FBSProblem(system, ds.provider, ComplexStiffness())
-    solver = HarmonicBalanceMethod(harmonics=HARMONICS, freq_domain_ode=problem,
-                                   corrector_parameterization=ArcLengthParameterization,
-                                   predictor=TangentPredictorBordered)
-
-    ig = FourierOmegaPoint.zero_amplitude(dimension=ds.N_IF, omega=w_hi)
-    rd = FourierOmegaPoint.new_from_first_harmonic(np.zeros((ds.N_IF, 1), complex), omega=-1.0)
-    ss = solver.solve_and_continue(
-        initial_guess=ig, initial_reference_direction=rd,
-        maximum_number_of_solutions=50000,
-        angular_frequency_range=[w_lo, w_hi],
-        solver_kwargs={"maximum_iterations": 200, "absolute_tolerance": 1e-8},
-        step_length_adaptation_kwargs={"base": 2.0, "initial_step_length": 0.01,
-                                       "maximum_step_length": 1.0,
-                                       "minimum_step_length": 1e-6,
-                                       "goal_number_of_iterations": 3},
-        jacobian_update_frequency=1, verbose=False)
-
-    Nt = Fourier.number_of_time_samples
-    u1 = np.array([problem.compute_full_response(four, w).coefficients[0, channels, 0]
-                   for four, w in zip(ss.fourier, ss.omega)]) * 2.0 / Nt
-    return np.asarray(ss.omega), u1
+    problem = FBSProblem(Substructures(ds.provider, excitation=ds.excitation(F0, F_DIR)),
+                         ds.interface(ds.flat_table(K, freq_table)))
+    branch = solver.continuation(problem, omega_range=(w_lo, w_hi), start="zero", direction=-1,
+                                 maximum_points=50000, verbose=False)
+    return branch.omega, branch.response(dofs=channels, harmonic=1)
 
 
 def direct_solve(omega, F0, K):
@@ -86,7 +66,7 @@ def direct_solve(omega, F0, K):
     u1 = np.empty((len(omega), len(channels)), dtype=complex)
     out_dofs, in_dofs = np.arange(ds.N_out), np.arange(ds.N_in)
     for i, w in enumerate(omega):
-        Y = ds.provider.compute_FRF(w, [1], out_dofs, in_dofs)[0]
+        Y = ds.provider.frf(w, [1], out_dofs, in_dofs)[0]
         K_star = np.diag(K_spline(w))
         Q = np.linalg.solve(np.eye(ds.N_IF) + ds.Bc @ Y @ ds.Bf.T @ K_star, ds.Bc @ Y @ F)
         u1[i] = (Y @ (F - ds.Bf.T @ K_star @ Q))[channels, 0]

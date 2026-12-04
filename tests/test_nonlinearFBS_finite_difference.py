@@ -8,11 +8,10 @@ import numpy as np
 import pytest
 
 from pyfbs.nonlinearFBS import (
-    AFT, FBSProblem, FBS_System, Fourier, FourierOmegaPoint,
-    HarmonicBalanceMethod, NumericalFRF,
+    AFTJoint, FBSProblem, HarmonicForce, Interface, NumericalFRF, Substructures, TimeDomainLaw,
 )
-from pyfbs.nonlinearFBS.finite_difference import (
-    CentralDifference, FiniteDifferenceJacobian, ForwardDifference,
+from pyfbs.nonlinearFBS.solver.jacobian import (
+    CentralDifference, FiniteDifference, FiniteDifferenceJacobian, ForwardDifference,
 )
 
 SAMPLE_NUMBER = 64
@@ -25,56 +24,46 @@ SCHEMES = [(ForwardDifference, 1e-4), (CentralDifference, 1e-6)]
 HARMONIC_SETS = [np.array([1]), np.array([1, 3])]
 
 
-class _CubicJoint(FBS_System):
-    """Diagonal law f = k q + alpha q^3 + c qdot + beta qdot^3 between two
-    random modal substructures; at AMPLITUDE and OMEGA all four terms are of
-    comparable size."""
+class _CubicLaw(TimeDomainLaw):
+    """Diagonal law f = k q + alpha q^3 + c qdot + beta qdot^3; at AMPLITUDE and OMEGA
+    all four terms are of comparable size."""
 
-    def __init__(self, seed=0):
-        rng = np.random.default_rng(seed)
-        n_modes = 6
-        self.angular_eig_freq = np.sort(rng.uniform(40.0, 400.0, n_modes))
-        self.eig_vec = rng.standard_normal((2 * N_INT, n_modes))
-        self.zeta = 0.02
-        self.B_coupling = np.hstack([np.eye(N_INT), -np.eye(N_INT)])   # q_rel = u_A - u_B
-        self.sample_number = SAMPLE_NUMBER
-        self.omega_ref = self.angular_eig_freq[0]
-        self.F0 = rng.standard_normal((2 * N_INT,))
-        self.k, self.alpha, self.c, self.beta = 1.0e3, 1.0e9, 0.5, 10.0
+    def __init__(self, k=1.0e3, alpha=1.0e9, c=0.5, beta=10.0):
+        self.k, self.alpha, self.c, self.beta = k, alpha, c, beta
 
-    def external_term(self, tau):
-        return self.F0[None, :, None] * np.cos(tau)[:, None, None]
+    def force(self, q, qdot, tau):
+        return self.k * q + self.alpha * q ** 3 + self.c * qdot + self.beta * qdot ** 3
 
-    def interface_force(self, u_rel, udot_rel, tau):
-        return (self.k * u_rel + self.alpha * u_rel ** 3
-                + self.c * udot_rel + self.beta * udot_rel ** 3)
+    def jacobian_q(self, q, qdot, tau):
+        return (self.k + 3.0 * self.alpha * q[:, :, 0][:, :, None] ** 2) * np.eye(q.shape[1])
 
-    def jacobian_interface_force(self, u_rel, udot_rel, tau):
-        return (self.k + 3.0 * self.alpha * u_rel[:, :, 0][:, :, None] ** 2) * np.eye(N_INT)
-
-    def jacobian_interface_force_qdot(self, u_rel, udot_rel, tau):
-        return (self.c + 3.0 * self.beta * udot_rel[:, :, 0][:, :, None] ** 2) * np.eye(N_INT)
+    def jacobian_qdot(self, q, qdot, tau):
+        return (self.c + 3.0 * self.beta * qdot[:, :, 0][:, :, None] ** 2) * np.eye(q.shape[1])
 
 
-def _build(harmonics):
-    system = _CubicJoint()
-    HarmonicBalanceMethod.update_dependencies(harmonics, system.sample_number)
-    provider = NumericalFRF.from_modal(system.angular_eig_freq, system.eig_vec, system.zeta)
-    return FBSProblem(system, provider, AFT())
-
-
-def _coefficients(seed=11):
-    """Random coefficients of physical size AMPLITUDE. Build AFTER the problem:
-    Fourier's class tables must already be sized."""
+def _build(harmonics, seed=0):
+    """Two random modal substructures coupled on N_INT DoFs (q_rel = u_A - u_B)."""
     rng = np.random.default_rng(seed)
-    shape = (Fourier.number_of_harmonics, N_INT, 1)
-    scale = 0.5 * Fourier.number_of_time_samples * AMPLITUDE
-    return scale * (rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
+    n_modes = 6
+    omega_r = np.sort(rng.uniform(40.0, 400.0, n_modes))
+    modes = rng.standard_normal((2 * N_INT, n_modes))
+    F0 = rng.standard_normal(2 * N_INT)
+    substructures = Substructures(NumericalFRF.from_modal(omega_r, modes, 0.02),
+                                  excitation=HarmonicForce(np.arange(2 * N_INT), F0))
+    interface = Interface(np.hstack([np.eye(N_INT), -np.eye(N_INT)]), joints=[AFTJoint(_CubicLaw())])
+    problem = FBSProblem(substructures, interface)
+    problem.setup(harmonics, SAMPLE_NUMBER)
+    return problem
 
 
-def _point(coefficients, omega=OMEGA):
-    """A FRESH point -- the caches live on the point."""
-    return FourierOmegaPoint(Fourier(coefficients.copy()), omega)
+def _x(problem, zero=False, seed=11):
+    """Real vector at OMEGA with random coefficients of physical size AMPLITUDE."""
+    rng = np.random.default_rng(seed)
+    shape = (problem.Nh, N_INT, 1)
+    scale = 0.5 * SAMPLE_NUMBER * AMPLITUDE
+    Q = np.zeros(shape, dtype=complex) if zero else scale * (rng.standard_normal(shape)
+                                                              + 1j * rng.standard_normal(shape))
+    return problem.pack(problem.state(OMEGA, Q_rel=Q))
 
 
 # ---------------------------------------------------------------------------
@@ -98,15 +87,13 @@ def test_scheme_error_order(scheme, order):
 
 @pytest.mark.parametrize("harmonics", HARMONIC_SETS, ids=["H1", "H1+3"])
 @pytest.mark.parametrize("scheme_class, tolerance", SCHEMES, ids=["forward", "central"])
-def test_coefficient_block_matches_analytic(harmonics, scheme_class, tolerance):
+def test_unknowns_block_matches_analytic(harmonics, scheme_class, tolerance):
     problem = _build(harmonics)
-    coefficients = _coefficients()
-    finite_difference = FiniteDifferenceJacobian(problem.compute_residue_RI, scheme_class())
+    x = _x(problem)
+    analytic = problem.jacobian(x)
+    numeric = FiniteDifferenceJacobian(problem.residual, scheme_class()).wrt_unknowns(x)
 
-    analytic = problem.compute_jacobian_of_residue_RI(_point(coefficients))
-    numeric = finite_difference.wrt_coefficients(_point(coefficients))
-
-    assert numeric.shape == analytic.shape == (problem.real_dimension, problem.real_dimension)
+    assert numeric.shape == analytic.shape == (problem.n_unknowns, problem.n_unknowns)
     assert np.allclose(numeric, analytic, rtol=0.0, atol=tolerance * np.abs(analytic).max())
 
 
@@ -114,25 +101,36 @@ def test_coefficient_block_matches_analytic(harmonics, scheme_class, tolerance):
 @pytest.mark.parametrize("scheme_class, tolerance", SCHEMES, ids=["forward", "central"])
 def test_omega_column_matches_analytic(harmonics, scheme_class, tolerance):
     problem = _build(harmonics)
-    coefficients = _coefficients()
-    finite_difference = FiniteDifferenceJacobian(problem.compute_residue_RI, scheme_class())
+    x = _x(problem)
+    analytic = problem.dR_domega(x)
+    numeric = FiniteDifferenceJacobian(problem.residual, scheme_class()).wrt_omega(x)
 
-    analytic = problem.compute_derivative_wrt_omega_RI(_point(coefficients))
-    numeric = finite_difference.wrt_omega(_point(coefficients))
-
-    assert numeric.shape == analytic.shape == (problem.real_dimension, 1)
+    assert numeric.shape == analytic.shape == (problem.n_unknowns, 1)
     assert np.allclose(numeric, analytic, rtol=0.0, atol=tolerance * np.abs(analytic).max())
 
 
 @pytest.mark.parametrize("scheme_class, tolerance", SCHEMES, ids=["forward", "central"])
-def test_coefficient_block_at_zero_amplitude(scheme_class, tolerance):
+def test_unknowns_block_at_zero_amplitude(scheme_class, tolerance):
     """The start of a branch: Q_rel = 0, so the step must not vanish."""
     problem = _build(np.array([1, 3]))
-    coefficients = np.zeros((Fourier.number_of_harmonics, N_INT, 1), dtype=complex)
-    finite_difference = FiniteDifferenceJacobian(problem.compute_residue_RI, scheme_class())
-
-    analytic = problem.compute_jacobian_of_residue_RI(_point(coefficients))
-    numeric = finite_difference.wrt_coefficients(_point(coefficients))
+    x = _x(problem, zero=True)
+    analytic = problem.jacobian(x)
+    numeric = FiniteDifferenceJacobian(problem.residual, scheme_class()).wrt_unknowns(x)
 
     assert np.all(np.isfinite(numeric))
     assert np.allclose(numeric, analytic, rtol=0.0, atol=tolerance * np.abs(analytic).max())
+
+
+def test_jacobian_choice_counts_residual_evaluations():
+    """FiniteDifference spends 2n evaluations on dR/dX (central) and 2 on dR/domega."""
+    problem = _build(np.array([1, 3]))
+    x = _x(problem)
+    choice = FiniteDifference(CentralDifference())
+    before = problem.residual_evaluations
+    choice.jacobian(problem, x)
+    after_jacobian = problem.residual_evaluations
+    choice.dR_domega(problem, x)
+
+    # the base value R(x) is computed once and remembered by the problem
+    assert after_jacobian - before == 2 * problem.n_unknowns + 1
+    assert problem.residual_evaluations - after_jacobian == 2

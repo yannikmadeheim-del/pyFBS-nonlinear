@@ -23,7 +23,8 @@ import numpy as np
 from numpy import zeros, sin, cos, tanh
 from scipy.linalg import eigh
 
-from pyfbs.nonlinearFBS import FBS_System
+from pyfbs.nonlinearFBS import (DLFTJoint, ForceTimeSeries, FrictionLaw, Interface, NumericalFRF,
+                                Substructures)
 
 Q1, Q2, Q3, Q4, Q5, Q6 = range(6)
 
@@ -89,51 +90,48 @@ def coupling_matrix():
     return B
 
 
-class BarBeamDLFT(FBS_System):
-    """Rigid DLFT normal contact + regularized friction.
+class RegularizedCoulomb(FrictionLaw):
+    """f_T = mu f_N tanh(alpha1 v_T), driven by the DLFT normal force f_N."""
 
-    Use with DLFTContactAFT(L_N, L_F, epsilon, g_zero=eps).
-    """
-    is_real_valued = True
+    def __init__(self, mu, alpha1):
+        self.mu, self.alpha1 = mu, alpha1
 
-    def __init__(self, params=None, sample_number=256):
+    def force(self, q, qdot, f_normal, tau):
+        return self.mu * f_normal * tanh(self.alpha1 * qdot)
+
+    def jacobian_q(self, q, qdot, f_normal, tau):
+        return zeros((len(tau), 1, 1))
+
+    def jacobian_qdot(self, q, qdot, f_normal, tau):
+        th = tanh(self.alpha1 * qdot[:, :, 0])
+        return (self.mu * f_normal[:, :, 0] * self.alpha1 * (1.0 - th * th))[:, :, None]
+
+    def jacobian_normal(self, q, qdot, f_normal, tau):
+        return self.mu * tanh(self.alpha1 * qdot)
+
+
+class BarBeamDLFT:
+    """Two bar+beam elements with rigid DLFT normal contact and regularized friction."""
+
+    def __init__(self, params=None):
         self.p = params or BarBeamParams()
-        self.sample_number = sample_number
-        self.omega_ref = 1.0                         # first undamped resonance
-        self.B_coupling = coupling_matrix()
+        self.B = coupling_matrix()
         self.mass_matrix, self.damping_matrix, self.stiffness_matrix = assemble(self.p)
         self.angular_eig_freq, self.eig_vec, self.zeta = modal_model(self.p)
 
-    def external_term(self, tau):
+    def external_force(self, tau):
         f = zeros((len(tau), 6, 1))
         f[:, Q1, 0] = self.p.P1 * cos(tau)                    # axial -> sliding
         f[:, Q2, 0] = -self.p.P2 * sin(tau) - self.p.P5       # transverse + clamping
         f[:, Q5, 0] = self.p.P5                               # clamping
         return f
 
-    # --- no additional law on the full interface ---
-    def interface_force(self, u_rel, udot_rel, tau):
-        return zeros((len(tau), N_IF, 1))
+    def substructures(self):
+        """Both elements from their modal data, with the harmonic forcing and the static clamping."""
+        return Substructures(NumericalFRF.from_modal(self.angular_eig_freq, self.eig_vec, self.zeta),
+                             excitation=ForceTimeSeries(self.external_force))
 
-    def jacobian_interface_force(self, u_rel, udot_rel, tau):
-        return zeros((len(tau), N_IF, N_IF))
-
-    def jacobian_interface_force_qdot(self, u_rel, udot_rel, tau):
-        return zeros((len(tau), N_IF, N_IF))
-
-    # --- friction f_T = mu f_N tanh(alpha1 v_T), driven by the DLFT normal force ---
-    def friction_force(self, u_F_rel, udot_F_rel, f_normal, tau):
-        p = self.p
-        return p.mu * f_normal * tanh(p.alpha1 * udot_F_rel)
-
-    def jacobian_friction_force(self, u_F_rel, udot_F_rel, f_normal, tau):
-        return zeros((len(tau), 1, 1))
-
-    def jacobian_friction_force_qdot(self, u_F_rel, udot_F_rel, f_normal, tau):
-        p = self.p
-        th = tanh(p.alpha1 * udot_F_rel[:, :, 0])
-        return (p.mu * f_normal[:, :, 0] * p.alpha1 * (1.0 - th * th))[:, :, None]
-
-    def jacobian_friction_force_normal(self, u_F_rel, udot_F_rel, f_normal, tau):
-        p = self.p
-        return p.mu * tanh(p.alpha1 * udot_F_rel)
+    def interface(self, epsilon):
+        """DLFT normal contact on x_N with the initial gap eps, friction on x_T."""
+        return Interface(self.B, joints=[DLFTJoint(L_N, L_F, friction_law=RegularizedCoulomb(self.p.mu, self.p.alpha1),
+                                                   epsilon=epsilon, gap=self.p.eps)])

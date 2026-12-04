@@ -1,108 +1,42 @@
 # Ported into pyFBS from pyhbm (branch vandcard_DLFT, commit 462a081).
-"""Nonlinear FBS solver ported from pyhbm: multi-harmonic balance + numerical
-path continuation with AFT and DLFT normal contact, consuming FRFs through the
-FRFProvider interface (NumericalFRF / ExperimentalFRF)."""
+"""Nonlinear FBS: multi-harmonic balance with numerical continuation for substructures
+coupled through nonlinear joints, in three groups:
 
-from .dynamical_system import (
-    FBSSetup,
-    FBS_System,
-    FBS_SystemComplexStiffness,
-    FBS_SystemComplexStiffnessExperimental
+- substructures: FRF providers and the external force
+- interface: topology (B, B_f, rigid pairs) and joints (AFT, DLFT, complex stiffness)
+- solver: harmonics, N_t, Jacobian choice, predictor, corrector and step control
+
+FBSProblem couples the first two; the Solver returns a Branch.
+"""
+
+from .substructures import (
+    FRFProvider, AmplitudeFRFProvider, NumericalFRF, ExperimentalFRF, ExperimentalAmplitudeFRF,
+    Substructures, Excitation, HarmonicForce, ForceTimeSeries,
 )
-
-from .frequency_domain import (
-    Fourier,
-    Fourier_Real,
-    FourierOmegaPoint,
-    ExtendedOmegaPoint,
-    JacobianFourier,
-    JacobianFourier_Real,
-    block_diag_stack_to_RI,
+from .interface import (
+    TimeDomainLaw, FrictionLaw, ComplexStiffnessLaw, ComplexStiffnessTable,
+    Joint, JointPoint, CompliantCoupling, AFTJoint, DLFTJoint, ComplexStiffnessJoint, Interface,
 )
-
-from .frf_provider import (
-    FRFProvider,
-    NumericalFRF,
-    ExperimentalFRF,
-    ModalVPFRF,
-    BlockDiagonalFRF,
-    AmplitudeFRFProvider,
-    ExperimentalAmplitudeFRF,
+from .problem import FBSProblem, State
+from .solver import (
+    Fourier, FourierReal, set_discretisation, physical_amplitude,
+    Analytic, FiniteDifference, ForwardDifference, CentralDifference, JacobianFree,
+    FiniteDifferenceJVP, NitsolStep, IdentityPreconditioner, FullJacobianPreconditioner, ScipyGMRES,
+    NewtonSettings, TangentPredictor, SecantPredictor, ArcLengthConstraint, OrthogonalConstraint,
+    StepLengthControl, FixedScaling, AutomaticScaling, Solver,
 )
-
-from .nonlinear_method import (
-    NonlinearMethod,
-    AFT,
-    DLFTContact,
-    DLFTContactAFT,
-    ComplexStiffness,
-    CombinedJointLaw,
-)
-
-from .hbm_problems import FBSProblem, FBSProblem_inc_rigid
-
-from .numerical_continuation.corrector_step import (
-    NewtonRaphson,
-    NewtonKrylov,
-    CorrectorParameterization,
-    OrthogonalParameterization,
-    ArcLengthParameterization,
-)
-
-from .numerical_continuation.predictor_step import (
-    Predictor,
-    TangentPredictorRobust,
-    TangentPredictorOne,
-    TangentPredictorTwo,
-    TangentPredictorBordered,
-    TangentPredictorKrylov,
-    SecantPredictor,
-    StepLengthAdaptation,
-    ExponentialAdaptation,
-    BiExponentialAdaptation,
-)
-
-from .core import (
-    SolutionSet,
-    FrequencySweepResult,
-    HarmonicBalanceMethod,
-)
-
-from .finite_difference import (
-    ForwardDifference,
-    CentralDifference,
-    FiniteDifferenceJacobian
-)
-
-from .JFNK import (
-    EpsilonParameter,
-    NitsolStep,
-    JacobianVectorProduct,
-    FiniteDifferenceJVP,
-    Preconditioner,
-    IdentityPreconditioner,
-    DelayedPreconditioner,
-    FullJacobianPreconditioner,
-    KrylovSolver,
-    ScipyGMRES,
-)
+from .results import Branch
 
 __all__ = [
-    "FBSSetup", "FBS_System", "FBS_SystemComplexStiffness", "FBS_SystemComplexStiffnessExperimental",
-    "Fourier", "Fourier_Real", "FourierOmegaPoint", "ExtendedOmegaPoint",
-    "JacobianFourier", "JacobianFourier_Real", "block_diag_stack_to_RI",
-    "FRFProvider", "NumericalFRF", "ExperimentalFRF", "ModalVPFRF", "BlockDiagonalFRF", "AmplitudeFRFProvider", "ExperimentalAmplitudeFRF",
-    "NonlinearMethod", "AFT", "DLFTContact", "DLFTContactAFT", "ComplexStiffness", "CombinedJointLaw",
-    "FBSProblem", "FBSProblem_inc_rigid",
-    "NewtonRaphson", "NewtonKrylov", "CorrectorParameterization",
-    "OrthogonalParameterization", "ArcLengthParameterization",
-    "Predictor", "TangentPredictorRobust", "TangentPredictorOne",
-    "TangentPredictorTwo", "TangentPredictorBordered",
-    "TangentPredictorKrylov", "SecantPredictor",
-    "StepLengthAdaptation", "ExponentialAdaptation", "BiExponentialAdaptation",
-    "SolutionSet", "FrequencySweepResult", "HarmonicBalanceMethod",
-    "ForwardDifference", "CentralDifference", "FiniteDifferenceJacobian",
-    "EpsilonParameter", "NitsolStep", "JacobianVectorProduct", "FiniteDifferenceJVP",
-    "Preconditioner", "IdentityPreconditioner", "DelayedPreconditioner",
-    "FullJacobianPreconditioner", "KrylovSolver", "ScipyGMRES",
+    "FRFProvider", "AmplitudeFRFProvider", "NumericalFRF", "ExperimentalFRF", "ExperimentalAmplitudeFRF",
+    "Substructures", "Excitation", "HarmonicForce", "ForceTimeSeries",
+    "TimeDomainLaw", "FrictionLaw", "ComplexStiffnessLaw", "ComplexStiffnessTable",
+    "Joint", "JointPoint", "CompliantCoupling", "AFTJoint", "DLFTJoint", "ComplexStiffnessJoint", "Interface",
+    "FBSProblem", "State",
+    "Fourier", "FourierReal", "set_discretisation", "physical_amplitude",
+    "Analytic", "FiniteDifference", "ForwardDifference", "CentralDifference", "JacobianFree",
+    "FiniteDifferenceJVP", "NitsolStep", "IdentityPreconditioner", "FullJacobianPreconditioner", "ScipyGMRES",
+    "NewtonSettings", "TangentPredictor", "SecantPredictor", "ArcLengthConstraint", "OrthogonalConstraint",
+    "StepLengthControl", "FixedScaling", "AutomaticScaling", "Solver",
+    "Branch",
 ]

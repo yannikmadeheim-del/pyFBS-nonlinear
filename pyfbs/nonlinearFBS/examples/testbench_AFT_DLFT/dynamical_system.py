@@ -7,7 +7,8 @@ by one polynomial joint law on all six DoFs:
 
     f = k q_rel + alpha q_rel^3 + c qdot_rel + beta qdot_rel^3
 
-Solved with DLFTContactAFT. L_N and L_F are empty, so the law is the f^nl,A block.
+evaluated by AFT. (A DLFT joint with this law and without normal and friction DoFs is
+the same joint: its force is then the AFT part alone.)
 Units: m, N, rad, s.
 """
 
@@ -18,7 +19,7 @@ import numpy as np
 import pandas as pd
 
 import pyfbs
-from pyfbs.nonlinearFBS import FBS_System
+from pyfbs.nonlinearFBS import TimeDomainLaw
 
 # --- Data ---------------------------------------------------------------------
 HERE = Path(__file__).resolve().parent
@@ -86,47 +87,19 @@ Bc[np.arange(N_IF), np.arange(nA, nA + N_IF)] = -1.0
 out_full = 0                 # first A reference DoF
 inp_full = nA + N_IF         # first B reference DoF
 
-# DLFTContactAFT localisations: no normal and no friction DoFs
-L_N = np.zeros((0, N_IF))
-L_F = np.zeros((0, N_IF))
 
-
-class TestbenchJoint(FBS_System):
+class TestbenchLaw(TimeDomainLaw):
     """f = k q + alpha q^3 + c qdot + beta qdot^3, diagonal on all six VP DoFs."""
-    is_real_valued = True
 
-    def __init__(self, k, alpha, c, beta, F0=1.0, sample_number=256):
-        self.B_coupling = Bc
+    def __init__(self, k, alpha, c, beta):
         self.k, self.alpha, self.c, self.beta = k, alpha, c, beta
-        self.F0 = F0
-        self.sample_number = sample_number
-        self.out_full, self.inp_full = out_full, inp_full
 
-    def external_term(self, tau):
-        f = np.zeros((len(tau), N, 1))
-        f[:, self.inp_full, 0] = self.F0 * np.cos(tau)
-        return f
+    def force(self, q, qdot, tau):
+        return (self.k * q + self.alpha * q ** 3
+                + self.c * qdot + self.beta * qdot ** 3)
 
-    # --- f^nl,A on the full interface; u_rel_dot is the physical velocity ---
-    def interface_force(self, u_rel, u_rel_dot, tau):
-        return (self.k * u_rel + self.alpha * u_rel ** 3
-                + self.c * u_rel_dot + self.beta * u_rel_dot ** 3)
+    def jacobian_q(self, q, qdot, tau):
+        return (self.k + 3 * self.alpha * q ** 2) * np.eye(N_IF)
 
-    def jacobian_interface_force(self, u_rel, u_rel_dot, tau):
-        return (self.k + 3 * self.alpha * u_rel ** 2) * np.eye(N_IF)
-
-    def jacobian_interface_force_qdot(self, u_rel, u_rel_dot, tau):
-        return (self.c + 3 * self.beta * u_rel_dot ** 2) * np.eye(N_IF)
-
-    # --- f^F on the n_F = 0 friction DoFs ---
-    def friction_force(self, u_F_rel, u_F_rel_dot, f_normal, tau):
-        return np.zeros((len(tau), 0, 1))
-
-    def jacobian_friction_force(self, u_F_rel, u_F_rel_dot, f_normal, tau):
-        return np.zeros((len(tau), 0, 0))
-
-    def jacobian_friction_force_qdot(self, u_F_rel, u_F_rel_dot, f_normal, tau):
-        return np.zeros((len(tau), 0, 0))
-
-    def jacobian_friction_force_normal(self, u_F_rel, u_F_rel_dot, f_normal, tau):
-        return np.zeros((len(tau), 0, 0))
+    def jacobian_qdot(self, q, qdot, tau):
+        return (self.c + 3 * self.beta * qdot ** 2) * np.eye(N_IF)

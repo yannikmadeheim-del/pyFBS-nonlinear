@@ -18,11 +18,10 @@ import numpy as np
 from numpy import zeros, cos
 from scipy.linalg import eigh
 
-from pyfbs.nonlinearFBS import FBS_System
+from pyfbs.nonlinearFBS import DLFTJoint, HarmonicForce, Interface, NumericalFRF, Substructures
 
-# DLFTContactAFT localisation: x_r is the normal DoF, no friction DoFs
+# DLFT localisation: x_r is the normal DoF, no friction DoFs
 L_N = np.ones((1, 1))
-L_F = np.zeros((0, 1))
 
 
 @dataclass
@@ -34,7 +33,6 @@ class RodParams:
     A:      float = 15.6e-4    # cross section [m^2]
     xi:     float = 7.5e-3     # modal damping ratio
     F0:     float = 25e3       # forcing amplitude at tip A [N]
-    sample_number: int = 1000  # time samples per period
 
     @property
     def k_rod(self):
@@ -54,9 +52,8 @@ def assemble_rod(p):
     return M[1:, 1:], K[1:, 1:]
 
 
-class TwoRodVibroImpact(FBS_System):
-    """Two identical rods, rigid unilateral contact on x_r (DLFT part of DLFTContactAFT)."""
-    is_real_valued = True
+class TwoRodVibroImpact:
+    """Two identical rods, rigid unilateral contact on x_r (DLFT, no friction DoFs)."""
 
     def __init__(self, params=None):
         p = params or RodParams()
@@ -72,39 +69,18 @@ class TwoRodVibroImpact(FBS_System):
         self.zeta = p.xi
         self.omega_ref = self.angular_eig_freq[0]        # first axial mode omega_1
 
-        self.total_dimension = 2 * n
         self.tipA_idx, self.tipB_idx = n - 1, 2 * n - 1
-        self.B_coupling = zeros((1, 2 * n))
-        self.B_coupling[0, [self.tipA_idx, self.tipB_idx]] = 1.0
+        self.B = zeros((1, 2 * n))
+        self.B[0, [self.tipA_idx, self.tipB_idx]] = 1.0
 
         self.k_rod = p.k_rod
         self.F0 = p.F0
-        self.sample_number = p.sample_number
 
-    def external_term(self, tau):
-        f = zeros((len(tau), self.total_dimension, 1))
-        f[:, self.tipA_idx, 0] = self.F0 * cos(tau)
-        return f
+    def substructures(self):
+        """Both rods from their modal data; F0 cos(omega t) at tip A."""
+        return Substructures(NumericalFRF.from_modal(self.angular_eig_freq, self.eig_vec, self.zeta),
+                             excitation=HarmonicForce(dofs=[self.tipA_idx], amplitude=self.F0))
 
-    # --- no additional law on the interface: DLFT supplies the contact force ---
-    def interface_force(self, u_rel, udot_rel, tau):
-        return zeros((len(tau), 1, 1))
-
-    def jacobian_interface_force(self, u_rel, udot_rel, tau):
-        return zeros((len(tau), 1, 1))
-
-    def jacobian_interface_force_qdot(self, u_rel, udot_rel, tau):
-        return zeros((len(tau), 1, 1))
-
-    # --- no friction DoFs (n_F = 0) ---
-    def friction_force(self, u_F_rel, u_F_rel_dot, f_normal, tau):
-        return zeros((len(tau), 0, 1))
-
-    def jacobian_friction_force(self, u_F_rel, u_F_rel_dot, f_normal, tau):
-        return zeros((len(tau), 0, 0))
-
-    def jacobian_friction_force_qdot(self, u_F_rel, u_F_rel_dot, f_normal, tau):
-        return zeros((len(tau), 0, 0))
-
-    def jacobian_friction_force_normal(self, u_F_rel, u_F_rel_dot, f_normal, tau):
-        return zeros((len(tau), 0, 1))
+    def interface(self, gap, epsilon):
+        """x_r with the DLFT contact: gap g0 [m], penalty epsilon [N/m]."""
+        return Interface(self.B, joints=[DLFTJoint(L_N, epsilon=epsilon, gap=gap)])

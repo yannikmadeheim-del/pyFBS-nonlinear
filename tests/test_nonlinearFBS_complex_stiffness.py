@@ -1,12 +1,10 @@
-"""ComplexStiffness (Extension A): analytic Jacobians against finite differences,
-the linear limit against closed-form LM-FBS, the first-harmonic equivalence
-with AFT for a diagonal cubic spring-damper law, and the tabulated stiffness of
-FBS_SystemComplexStiffnessExperimental.
+"""ComplexStiffnessJoint (Extension A): analytic Jacobians against finite differences,
+the linear limit against closed-form LM-FBS, the first-harmonic equivalence with AFT
+for a diagonal cubic spring-damper law, and the tabulated law ComplexStiffnessTable.
 
-Self-contained: random modal data through NumericalFRF, whose dY/domega is
-analytic, so the omega checks test the method and not the FRF provider. The
-same setup and law parameters feed a time-domain system (for AFT) and a
-frequency-domain system (for ComplexStiffness).
+Self-contained: random modal data through NumericalFRF, whose dY/domega is analytic, so
+the omega checks test the joint and not the FRF provider. The same substructures feed a
+problem with an AFT joint and one with a complex stiffness joint.
 """
 import warnings
 
@@ -14,124 +12,119 @@ import numpy as np
 import pytest
 
 from pyfbs.nonlinearFBS import (
-    AFT, ComplexStiffness, FBSProblem, FBS_System, FBS_SystemComplexStiffness,
-    FBS_SystemComplexStiffnessExperimental,
-    Fourier, FourierOmegaPoint, HarmonicBalanceMethod, NumericalFRF,
+    AFTJoint, ComplexStiffnessJoint, ComplexStiffnessLaw, ComplexStiffnessTable, FBSProblem,
+    HarmonicForce, Interface, NewtonSettings, NumericalFRF, Solver, Substructures, TimeDomainLaw,
 )
+from pyfbs.nonlinearFBS.solver.fourier import Fourier
 
 HARMONICS = np.array([1])
-SAMPLE_NUMBER = 64            # first harmonic of a cubic law is alias-free for Nt > 4
+SAMPLE_NUMBER = 64            # first harmonic of a cubic law is alias-free for N_t > 4
 N_INT = 3
 OMEGA = 150.0
 AMPLITUDE = 1.0e-3            # physical amplitude scale of the random test points
 
-# f = k q + alpha q^3 + c qdot + beta qdot^3 on every interface DOF; at
-# AMPLITUDE and OMEGA all four terms are of comparable size
+# f = k q + alpha q^3 + c qdot + beta qdot^3 on every interface DoF; at AMPLITUDE and
+# OMEGA all four terms are of comparable size
 CUBIC = dict(k=1.0e3, alpha=1.0e9, c=0.5, beta=10.0)
 SPRING_DAMPER = dict(k=1.0e3, alpha=0.0, c=0.5, beta=0.0)
 SPRING = dict(k=1.0e3, alpha=0.0, c=0.0, beta=0.0)
 ACTIVE_DAMPER = dict(k=1.0e3, alpha=0.0, c=-0.5, beta=0.0)   # Im k* = omega c < 0: not passive
 
 
-def _setup(system, k, alpha, c, beta, seed=0):
-    """Two random modal substructures coupled on N_INT DOFs, monoharmonic excitation."""
-    rng = np.random.default_rng(seed)
-    n_modes = 6
-    system.total_dimension = 2 * N_INT
-    system.angular_eig_freq = np.sort(rng.uniform(40.0, 400.0, n_modes))
-    system.eig_vec = rng.standard_normal((system.total_dimension, n_modes))
-    system.zeta = 0.02
-    system.B_coupling = np.hstack([np.eye(N_INT), -np.eye(N_INT)])   # q_rel = u_A - u_B
-    system.sample_number = SAMPLE_NUMBER
-    system.omega_ref = system.angular_eig_freq[0]
-    system.F0 = rng.standard_normal((system.total_dimension,))
-    system.k, system.alpha, system.c, system.beta = k, alpha, c, beta
-
-
-class _TimeDomain(FBS_System):
+class _TimeDomain(TimeDomainLaw):
     """Diagonal law f = k q + alpha q^3 + c qdot + beta qdot^3, for AFT."""
 
     def __init__(self, k, alpha, c, beta):
-        _setup(self, k, alpha, c, beta)
+        self.k, self.alpha, self.c, self.beta = k, alpha, c, beta
 
-    def external_term(self, tau):
-        return self.F0[None, :, None] * np.cos(tau)[:, None, None]
+    def force(self, q, qdot, tau):
+        return self.k * q + self.alpha * q ** 3 + self.c * qdot + self.beta * qdot ** 3
 
-    def interface_force(self, u_rel, udot_rel, tau):
-        return (self.k * u_rel + self.alpha * u_rel ** 3
-                + self.c * udot_rel + self.beta * udot_rel ** 3)
+    def jacobian_q(self, q, qdot, tau):
+        return (self.k + 3.0 * self.alpha * q[:, :, 0][:, :, None] ** 2) * np.eye(q.shape[1])
 
-    def jacobian_interface_force(self, u_rel, udot_rel, tau):
-        return (self.k + 3.0 * self.alpha * u_rel[:, :, 0][:, :, None] ** 2) * np.eye(N_INT)
-
-    def jacobian_interface_force_qdot(self, u_rel, udot_rel, tau):
-        return (self.c + 3.0 * self.beta * udot_rel[:, :, 0][:, :, None] ** 2) * np.eye(N_INT)
+    def jacobian_qdot(self, q, qdot, tau):
+        return (self.c + 3.0 * self.beta * qdot[:, :, 0][:, :, None] ** 2) * np.eye(q.shape[1])
 
 
-class _FrequencyDomain(FBS_SystemComplexStiffness):
+class _FrequencyDomain(ComplexStiffnessLaw):
     """First-harmonic (describing-function) stiffness of the _TimeDomain law:
     k* = k + 3/4 alpha a^2 + i omega (c + 3/4 beta omega^2 a^2)."""
 
     def __init__(self, k, alpha, c, beta):
-        _setup(self, k, alpha, c, beta)
+        self.k, self.alpha, self.c, self.beta = k, alpha, c, beta
 
-    def external_term(self, tau):
-        return self.F0[None, :, None] * np.cos(tau)[:, None, None]
-
-    def complex_stiffness(self, omega, amplitude):
+    def stiffness(self, omega, amplitude):
         return (self.k + 0.75 * self.alpha * amplitude ** 2
                 + 1j * omega * (self.c + 0.75 * self.beta * omega ** 2 * amplitude ** 2))
 
-    def complex_stiffness_derivative_amplitude(self, omega, amplitude):
+    def derivative_amplitude(self, omega, amplitude):
         return 1.5 * self.alpha * amplitude + 1j * omega * 1.5 * self.beta * omega ** 2 * amplitude
 
-    def complex_stiffness_derivative_omega(self, omega, amplitude):
+    def derivative_omega(self, omega, amplitude):
         return 1j * (self.c + 2.25 * self.beta * omega ** 2 * amplitude ** 2)
 
 
-class _ScalarSpring(_FrequencyDomain):
-    """Constant law returned as plain scalars, to exercise the broadcast in ComplexStiffness."""
+class _ScalarSpring(ComplexStiffnessLaw):
+    """Constant law returned as plain scalars, to exercise the broadcast in the joint."""
 
-    def complex_stiffness(self, omega, amplitude):
+    def __init__(self, k, **unused):
+        self.k = k
+
+    def stiffness(self, omega, amplitude):
         return self.k
 
-    def complex_stiffness_derivative_amplitude(self, omega, amplitude):
+    def derivative_amplitude(self, omega, amplitude):
         return 0.0
 
-    def complex_stiffness_derivative_omega(self, omega, amplitude):
+    def derivative_omega(self, omega, amplitude):
         return 0.0
 
 
-def _build(method, law=CUBIC, harmonics=HARMONICS, system_class=None):
-    """FBSProblem with the system type that matches the method, unless given."""
-    if system_class is None:
-        system_class = _FrequencyDomain if isinstance(method, ComplexStiffness) else _TimeDomain
-    system = system_class(**law)
-    HarmonicBalanceMethod.update_dependencies(harmonics, system.sample_number)
-    provider = NumericalFRF.from_modal(system.angular_eig_freq, system.eig_vec, system.zeta)
-    return FBSProblem(system, provider, method)
+def _build(joint, harmonics=HARMONICS, seed=0):
+    """Two random modal substructures coupled on N_INT DoFs (q_rel = u_A - u_B)."""
+    rng = np.random.default_rng(seed)
+    n_modes = 6
+    omega_r = np.sort(rng.uniform(40.0, 400.0, n_modes))
+    modes = rng.standard_normal((2 * N_INT, n_modes))
+    F0 = rng.standard_normal(2 * N_INT)
+    substructures = Substructures(NumericalFRF.from_modal(omega_r, modes, 0.02),
+                                  excitation=HarmonicForce(np.arange(2 * N_INT), F0))
+    problem = FBSProblem(substructures, Interface(np.hstack([np.eye(N_INT), -np.eye(N_INT)]),
+                                                  joints=[joint]))
+    problem.setup(harmonics, SAMPLE_NUMBER)
+    return problem
+
+
+def _stiffness_problem(law=CUBIC, law_class=_FrequencyDomain):
+    return _build(ComplexStiffnessJoint(law_class(**law)))
 
 
 def _coefficients(seed=11):
-    """Random first-harmonic coefficients of physical size AMPLITUDE, with the
-    last DOF at exactly zero amplitude so the zero guard is always exercised.
-    Build AFTER the problem: Fourier's class tables must already be sized."""
+    """Random first-harmonic coefficients of physical size AMPLITUDE, with the last DoF at
+    exactly zero amplitude so the zero guard is always exercised."""
     rng = np.random.default_rng(seed)
     shape = (1, N_INT, 1)
-    scale = 0.5 * Fourier.number_of_time_samples * AMPLITUDE
+    scale = 0.5 * SAMPLE_NUMBER * AMPLITUDE
     coefficients = scale * (rng.standard_normal(shape) + 1j * rng.standard_normal(shape))
     coefficients[0, -1, 0] = 0.0
     return coefficients
 
 
-def _point(coefficients, omega=OMEGA):
-    """A FRESH point -- the caches live on the point."""
-    return FourierOmegaPoint(Fourier(coefficients.copy()), omega)
+def _x(problem, coefficients, omega=OMEGA):
+    return problem.pack(problem.state(omega, Q_rel=coefficients.copy()))
+
+
+def _joint_point(problem, coefficients, omega=OMEGA):
+    return problem._joint_points(problem._point(_x(problem, coefficients, omega)))[0]
+
+
+def _joint_call(problem, name, coefficients, omega=OMEGA):
+    return getattr(problem.joints[0], name)(_joint_point(problem, coefficients, omega))
 
 
 def _force_RI(problem, coefficients, omega=OMEGA):
-    F = problem.method.compute_F_int(_point(coefficients, omega), problem.ode)
-    return np.concatenate((F.real, F.imag))
+    return Fourier.coefficients_to_RI(_joint_call(problem, "force", coefficients, omega))
 
 
 def _directions(n, count=3, seed=3):
@@ -141,45 +134,48 @@ def _directions(n, count=3, seed=3):
         yield direction / np.linalg.norm(direction)
 
 
+def _perturbation(step, direction):
+    return Fourier.RI_to_coefficients(step * direction, N_INT)
+
+
 # ---------------------------------------------------------------------------
 # setup
 # ---------------------------------------------------------------------------
 
-def test_bind_rejects_higher_harmonics():
+def test_setup_rejects_higher_harmonics():
     with pytest.raises(ValueError):
-        _build(ComplexStiffness(), harmonics=np.array([1, 3]))
+        _build(ComplexStiffnessJoint(_FrequencyDomain(**CUBIC)), harmonics=np.array([1, 3]))
 
 
-def test_bind_rejects_time_domain_system():
+def test_rejects_time_domain_law():
     with pytest.raises(TypeError):
-        _build(ComplexStiffness(), system_class=_TimeDomain)
+        ComplexStiffnessJoint(_TimeDomain(**CUBIC))
 
 
 def test_scalar_law_is_broadcast():
-    """A law that returns plain numbers yields one value per interface DOF."""
-    problem = _build(ComplexStiffness(), law=SPRING, system_class=_ScalarSpring)
+    """A law that returns plain numbers yields one value per interface DoF."""
+    problem = _stiffness_problem(SPRING, _ScalarSpring)
     coefficients = _coefficients()
-    point = _point(coefficients)
 
-    force = problem.method.compute_F_int(point, problem.ode)
-    assert force.shape == (N_INT, 1)
-    assert np.allclose(force, SPRING["k"] * coefficients.reshape(-1, 1))
-    assert problem.method.compute_J_int_RI(point, problem.ode).shape == (2 * N_INT, 2 * N_INT)
-    assert problem.method.compute_dF_int_domega_RI(point, problem.ode).shape == (2 * N_INT, 1)
+    force = _joint_call(problem, "force", coefficients)
+    assert force.shape == (1, N_INT, 1)
+    assert np.allclose(force, SPRING["k"] * coefficients)
+    assert _joint_call(problem, "dforce_dQ_RI", coefficients).shape == (2 * N_INT, 2 * N_INT)
+    assert _joint_call(problem, "dforce_domega_RI", coefficients).shape == (2 * N_INT, 1)
 
 
 def test_negative_loss_stiffness_warns():
     """Im k* < 0 feeds energy into the structure every cycle: the law is not passive."""
-    problem = _build(ComplexStiffness(), law=ACTIVE_DAMPER)
+    problem = _stiffness_problem(ACTIVE_DAMPER)
     with pytest.warns(UserWarning, match="not passive"):
-        problem.method.compute_F_int(_point(_coefficients()), problem.ode)
+        _joint_call(problem, "force", _coefficients())
 
 
 def test_passive_law_does_not_warn():
-    problem = _build(ComplexStiffness(), law=CUBIC)
+    problem = _stiffness_problem(CUBIC)
     with warnings.catch_warnings():
         warnings.simplefilter("error")          # any warning would fail the test
-        problem.method.compute_F_int(_point(_coefficients()), problem.ode)
+        _joint_call(problem, "force", _coefficients())
 
 
 # ---------------------------------------------------------------------------
@@ -187,30 +183,29 @@ def test_passive_law_does_not_warn():
 # ---------------------------------------------------------------------------
 
 def test_force_jacobian_matches_finite_differences():
-    problem = _build(ComplexStiffness())
+    problem = _stiffness_problem()
     coefficients = _coefficients()
-    J = problem.method.compute_J_int_RI(_point(coefficients), problem.ode)
+    J = _joint_call(problem, "dforce_dQ_RI", coefficients)
 
     step = 1e-7 * np.abs(coefficients).max()
     for direction in _directions(N_INT):
-        perturbation = Fourier.new_from_RI(step * direction).coefficients
+        perturbation = _perturbation(step, direction)
         finite_difference = (_force_RI(problem, coefficients + perturbation)
                              - _force_RI(problem, coefficients - perturbation)) / (2.0 * step)
         analytic = J @ direction
-        assert np.allclose(finite_difference, analytic,
-                           rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
+        assert np.allclose(finite_difference, analytic, rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
 
 
 def test_jacobian_converges_under_step_refinement():
     """Central differences converge with step^2 only if the analytic Jacobian is right."""
-    problem = _build(ComplexStiffness())
+    problem = _stiffness_problem()
     coefficients = _coefficients()
-    J = problem.method.compute_J_int_RI(_point(coefficients), problem.ode)
+    J = _joint_call(problem, "dforce_dQ_RI", coefficients)
     direction = next(_directions(N_INT))
 
     errors = []
     for step in 1e-2 * np.abs(coefficients).max() * np.array([1.0, 0.1, 0.01]):
-        perturbation = Fourier.new_from_RI(step * direction).coefficients
+        perturbation = _perturbation(step, direction)
         finite_difference = (_force_RI(problem, coefficients + perturbation)
                              - _force_RI(problem, coefficients - perturbation)) / (2.0 * step)
         errors.append(np.abs(finite_difference - J @ direction).max())
@@ -220,40 +215,35 @@ def test_jacobian_converges_under_step_refinement():
 
 
 def test_domega_matches_finite_differences():
-    problem = _build(ComplexStiffness())
+    problem = _stiffness_problem()
     coefficients = _coefficients()
-    analytic = problem.method.compute_dF_int_domega_RI(_point(coefficients), problem.ode)
+    analytic = _joint_call(problem, "dforce_domega_RI", coefficients)
 
     step = 1e-6 * OMEGA
     finite_difference = (_force_RI(problem, coefficients, OMEGA + step)
                          - _force_RI(problem, coefficients, OMEGA - step)) / (2.0 * step)
-    assert np.allclose(finite_difference, analytic,
-                       rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
+    assert np.allclose(finite_difference, analytic, rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
 
 
 def test_residual_jacobians_match_finite_differences():
-    """The same checks through FBSProblem: RI layout and admittance product."""
-    problem = _build(ComplexStiffness())
+    """The same checks through FBSProblem: real layout and admittance product."""
+    problem = _stiffness_problem()
     coefficients = _coefficients()
-    J = problem.compute_jacobian_of_residue_RI(_point(coefficients))
+    J = problem.jacobian(_x(problem, coefficients))
 
     step = 1e-7 * np.abs(coefficients).max()
     for direction in _directions(N_INT):
-        perturbation = Fourier.new_from_RI(step * direction).coefficients
-        finite_difference = (problem.compute_residue_RI(_point(coefficients + perturbation))
-                             - problem.compute_residue_RI(_point(coefficients - perturbation))
-                             ) / (2.0 * step)
+        perturbation = _perturbation(step, direction)
+        finite_difference = (problem.residual(_x(problem, coefficients + perturbation))
+                             - problem.residual(_x(problem, coefficients - perturbation))) / (2.0 * step)
         analytic = J @ direction
-        assert np.allclose(finite_difference, analytic,
-                           rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
+        assert np.allclose(finite_difference, analytic, rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
 
-    analytic = problem.compute_derivative_wrt_omega_RI(_point(coefficients))
+    analytic = problem.dR_domega(_x(problem, coefficients))
     step = 1e-6 * OMEGA
-    finite_difference = (problem.compute_residue_RI(_point(coefficients, OMEGA + step))
-                         - problem.compute_residue_RI(_point(coefficients, OMEGA - step))
-                         ) / (2.0 * step)
-    assert np.allclose(finite_difference, analytic,
-                       rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
+    finite_difference = (problem.residual(_x(problem, coefficients, OMEGA + step))
+                         - problem.residual(_x(problem, coefficients, OMEGA - step))) / (2.0 * step)
+    assert np.allclose(finite_difference, analytic, rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
 
 
 # ---------------------------------------------------------------------------
@@ -262,13 +252,13 @@ def test_residual_jacobians_match_finite_differences():
 
 @pytest.mark.parametrize("law", [SPRING, SPRING_DAMPER], ids=["real_stiffness", "spring_damper"])
 def test_constant_stiffness_reproduces_linear_lmfbs(law):
-    """linear_initialization solves (I + Y_int (K + i omega C)) Q = F_adm in closed
-    form; the residual of ComplexStiffness must vanish at that point."""
-    problem = _build(ComplexStiffness(), law=law)
-    x = problem.linear_initialization(OMEGA, law["k"] * np.ones(N_INT), law["c"] * np.ones(N_INT))
+    """linear_state solves (I + Y_int (K + i omega C)) Q = F_adm in closed form; the
+    residual of the complex stiffness joint must vanish at that point."""
+    problem = _stiffness_problem(law)
+    state = problem.linear_state(OMEGA, law["k"] * np.ones(N_INT), law["c"] * np.ones(N_INT))
 
-    residual = problem.compute_residue_RI(x)
-    assert np.abs(residual).max() <= 1e-10 * np.abs(x.fourier.coefficients).max()
+    residual = problem.residual(problem.pack(state))
+    assert np.abs(residual).max() <= 1e-10 * np.abs(state.Q_rel).max()
 
 
 # ---------------------------------------------------------------------------
@@ -277,43 +267,40 @@ def test_constant_stiffness_reproduces_linear_lmfbs(law):
 
 @pytest.mark.parametrize("law", [SPRING_DAMPER, CUBIC], ids=["spring_damper", "cubic"])
 def test_matches_first_harmonic_aft(law):
-    """With harmonics [1], AFT returns exactly the first Fourier coefficient of the
-    law, i.e. its describing function: force and both Jacobians must agree. The
-    spring-damper case checks the sign and phase of the loss stiffness."""
-    aft = _build(AFT(), law=law)
-    complex_stiffness = _build(ComplexStiffness(), law=law)
+    """With harmonics [1], AFT returns exactly the first Fourier coefficient of the law,
+    i.e. its describing function: force and both Jacobians must agree. The spring-damper
+    case checks the sign and phase of the loss stiffness."""
+    aft = _build(AFTJoint(_TimeDomain(**law)))
+    complex_stiffness = _stiffness_problem(law)
     coefficients = _coefficients()
 
-    for name in ("compute_F_int", "compute_J_int_RI", "compute_dF_int_domega_RI"):
-        reference = getattr(aft.method, name)(_point(coefficients), aft.ode)
-        result = getattr(complex_stiffness.method, name)(_point(coefficients),
-                                                         complex_stiffness.ode)
-        assert np.allclose(result, reference,
-                           rtol=1e-9, atol=1e-12 * np.abs(reference).max()), name
+    for name in ("force", "dforce_dQ_RI", "dforce_domega_RI"):
+        reference = _joint_call(aft, name, coefficients)
+        result = _joint_call(complex_stiffness, name, coefficients)
+        assert np.allclose(result, reference, rtol=1e-9, atol=1e-12 * np.abs(reference).max()), name
 
 
 def test_solution_matches_first_harmonic_aft():
-    """Fixed-frequency Newton solves from the same linear seed land on the same point."""
-    solver_kwargs = {"maximum_iterations": 100, "absolute_tolerance": 1e-10}
+    """Fixed-frequency solves (Solver.solve_point) from the same linear start land on the
+    same point."""
+    solver = Solver(HARMONICS, SAMPLE_NUMBER, newton=NewtonSettings(maximum_iterations=100, tolerance=1e-10))
     solutions = []
-    for method in (AFT(), ComplexStiffness()):
-        problem = _build(method)
-        solver = HarmonicBalanceMethod(harmonics=HARMONICS, freq_domain_ode=problem)
-        seed = problem.linear_initialization(OMEGA, CUBIC["k"] * np.ones(N_INT),
-                                             CUBIC["c"] * np.ones(N_INT))
-        solution, _, success, _ = solver.solve_fixed_frequency(seed, **solver_kwargs)
-        assert success
-        solutions.append(solution.fourier.coefficients)
+    for joint in (AFTJoint(_TimeDomain(**CUBIC)), ComplexStiffnessJoint(_FrequencyDomain(**CUBIC))):
+        problem = _build(joint)
+        start = problem.linear_state(OMEGA, CUBIC["k"] * np.ones(N_INT), CUBIC["c"] * np.ones(N_INT))
+        branch = solver.solve_point(problem, start)
+        assert len(branch) == 1 and branch.converged[0], branch.termination
+        assert branch.omega[0] == OMEGA
+        solutions.append(branch.states[0].Q_rel)
 
-    assert np.allclose(solutions[1], solutions[0],
-                       rtol=1e-8, atol=1e-10 * np.abs(solutions[0]).max())
+    assert np.allclose(solutions[1], solutions[0], rtol=1e-8, atol=1e-10 * np.abs(solutions[0]).max())
 
 
 # ---------------------------------------------------------------------------
-# Tabulated stiffness: FBS_SystemComplexStiffnessExperimental
+# Tabulated law: ComplexStiffnessTable
 # ---------------------------------------------------------------------------
 
-# each DOF has its own amplitude grid; the grids enclose OMEGA and the test points
+# each DoF has its own amplitude grid; the grids enclose OMEGA and the test points
 OMEGA_GRID = np.linspace(50.0, 300.0, 12)
 AMPLITUDE_SCALE = np.array([1.0, 1.5, 2.0])
 A_REF = 2.0e-3
@@ -324,8 +311,8 @@ def _amplitude_grid(n, start=0.0, stop=8.0e-3):
 
 
 def _cubic_law(omega, amplitude):
-    """Describing function of CUBIC, the same as _FrequencyDomain.complex_stiffness."""
-    return _FrequencyDomain(**CUBIC).complex_stiffness(omega, amplitude)
+    """Describing function of CUBIC."""
+    return _FrequencyDomain(**CUBIC).stiffness(omega, amplitude)
 
 
 def _soft_law(omega, amplitude):
@@ -340,24 +327,6 @@ def _table(law, omega_grid=OMEGA_GRID, amplitude_grid=None):
     return omega_grid, amplitude_grid, law(omega_grid[:, None, None], amplitude_grid[None, :, :])
 
 
-class _Tabulated(FBS_SystemComplexStiffnessExperimental):
-    """Same setup as the other test systems, law from a table."""
-
-    def __init__(self, omega, amplitude, K):
-        super().__init__(omega, amplitude, K)
-        _setup(self, **CUBIC)
-
-    def external_term(self, tau):
-        return self.F0[None, :, None] * np.cos(tau)[:, None, None]
-
-
-def _build_tabulated(*table):
-    system = _Tabulated(*table)
-    HarmonicBalanceMethod.update_dependencies(HARMONICS, system.sample_number)
-    provider = NumericalFRF.from_modal(system.angular_eig_freq, system.eig_vec, system.zeta)
-    return FBSProblem(system, provider, ComplexStiffness())
-
-
 @pytest.mark.parametrize("case", ["1D amplitude", "wrong K shape", "decreasing omega",
                                   "decreasing amplitude", "3 amplitude levels"])
 def test_table_rejects_invalid_input(case):
@@ -370,76 +339,73 @@ def test_table_rejects_invalid_input(case):
         "3 amplitude levels": (omega, amplitude[:3], K[:, :3]),
     }[case]
     with pytest.raises(ValueError):
-        FBS_SystemComplexStiffnessExperimental(*broken)
+        ComplexStiffnessTable(*broken)
 
 
 def test_table_reproduces_polynomial_law():
-    """CUBIC is at most cubic in omega and quadratic in a, so the cubic splines
-    reproduce it exactly: force and both Jacobians equal the analytic system."""
-    analytic = _build(ComplexStiffness())
-    tabulated = _build_tabulated(*_table(_cubic_law))
+    """CUBIC is at most cubic in omega and quadratic in a, so the cubic splines reproduce
+    it exactly: force and both Jacobians equal the analytic law."""
+    analytic = _stiffness_problem()
+    tabulated = _build(ComplexStiffnessJoint(ComplexStiffnessTable(*_table(_cubic_law))))
     coefficients = _coefficients()
 
-    for name in ("compute_F_int", "compute_J_int_RI", "compute_dF_int_domega_RI"):
-        reference = getattr(analytic.method, name)(_point(coefficients), analytic.ode)
-        result = getattr(tabulated.method, name)(_point(coefficients), tabulated.ode)
-        assert np.allclose(result, reference,
-                           rtol=1e-7, atol=1e-9 * np.abs(reference).max()), name
+    for name in ("force", "dforce_dQ_RI", "dforce_domega_RI"):
+        reference = _joint_call(analytic, name, coefficients)
+        result = _joint_call(tabulated, name, coefficients)
+        assert np.allclose(result, reference, rtol=1e-7, atol=1e-9 * np.abs(reference).max()), name
 
 
 def test_table_interpolation_error_decreases_with_refinement():
-    """Guide A4: for a non-polynomial law the interpolation error of cubic splines
-    falls with about the fourth power of the grid spacing, once the grid resolves
-    the law (16 points: spacing about A_REF / 4)."""
+    """For a non-polynomial law the interpolation error of cubic splines falls with about
+    the fourth power of the grid spacing, once the grid resolves the law (16 points:
+    spacing about A_REF / 4)."""
     rng = np.random.default_rng(5)
     omega_queries = rng.uniform(OMEGA_GRID[0], OMEGA_GRID[-1], 20)
     amplitude_queries = rng.uniform(0.0, 8.0e-3, (20, 1)) * AMPLITUDE_SCALE
 
     errors = []
     for n in (16, 32):
-        table = FBS_SystemComplexStiffnessExperimental(
-            *_table(_soft_law, np.linspace(OMEGA_GRID[0], OMEGA_GRID[-1], n), _amplitude_grid(n)))
-        errors.append(max(np.abs(table.complex_stiffness(w, a) - _soft_law(w, a)).max()
+        table = ComplexStiffnessTable(*_table(_soft_law, np.linspace(OMEGA_GRID[0], OMEGA_GRID[-1], n),
+                                              _amplitude_grid(n)))
+        errors.append(max(np.abs(table.stiffness(w, a) - _soft_law(w, a)).max()
                           for w, a in zip(omega_queries, amplitude_queries)))
 
     assert errors[1] < errors[0] / 8.0
 
 
 def test_table_jacobians_match_finite_differences():
-    """The spline derivatives are consistent with the spline values, through ComplexStiffness."""
-    problem = _build_tabulated(*_table(_soft_law))
+    """The spline derivatives are consistent with the spline values, through the joint."""
+    problem = _build(ComplexStiffnessJoint(ComplexStiffnessTable(*_table(_soft_law))))
     coefficients = _coefficients()
-    J = problem.method.compute_J_int_RI(_point(coefficients), problem.ode)
+    J = _joint_call(problem, "dforce_dQ_RI", coefficients)
 
     step = 1e-7 * np.abs(coefficients).max()
     for direction in _directions(N_INT):
-        perturbation = Fourier.new_from_RI(step * direction).coefficients
+        perturbation = _perturbation(step, direction)
         finite_difference = (_force_RI(problem, coefficients + perturbation)
                              - _force_RI(problem, coefficients - perturbation)) / (2.0 * step)
         analytic = J @ direction
-        assert np.allclose(finite_difference, analytic,
-                           rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
+        assert np.allclose(finite_difference, analytic, rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
 
-    analytic = problem.method.compute_dF_int_domega_RI(_point(coefficients), problem.ode)
+    analytic = _joint_call(problem, "dforce_domega_RI", coefficients)
     step = 1e-6 * OMEGA
     finite_difference = (_force_RI(problem, coefficients, OMEGA + step)
                          - _force_RI(problem, coefficients, OMEGA - step)) / (2.0 * step)
-    assert np.allclose(finite_difference, analytic,
-                       rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
+    assert np.allclose(finite_difference, analytic, rtol=1e-6, atol=1e-8 * np.abs(analytic).max())
 
 
 def test_table_holds_value_below_smallest_amplitude():
     """Below the table the smallest level is held, with zero amplitude derivative and a warning."""
     amplitude_grid = _amplitude_grid(10, start=1.0e-3)
-    table = FBS_SystemComplexStiffnessExperimental(*_table(_soft_law, amplitude_grid=amplitude_grid))
-    amplitude = np.array([0.0, 4.0e-3, 4.0e-3])          # DOF 0 below its smallest level
+    table = ComplexStiffnessTable(*_table(_soft_law, amplitude_grid=amplitude_grid))
+    amplitude = np.array([0.0, 4.0e-3, 4.0e-3])          # DoF 0 below its smallest level
 
     with pytest.warns(UserWarning, match="below the smallest"):
-        value = table.complex_stiffness(OMEGA, amplitude)
+        value = table.stiffness(OMEGA, amplitude)
     with pytest.warns(UserWarning, match="below the smallest"):
-        slope = table.complex_stiffness_derivative_amplitude(OMEGA, amplitude)
+        slope = table.derivative_amplitude(OMEGA, amplitude)
 
-    held = table.complex_stiffness(OMEGA, amplitude_grid[0])
+    held = table.stiffness(OMEGA, amplitude_grid[0])
     assert np.isclose(value[0], held[0])
     assert slope[0] == 0.0 and np.all(slope[1:] != 0.0)
 
@@ -448,6 +414,6 @@ def test_table_holds_value_below_smallest_amplitude():
                                               (OMEGA, np.array([1.0e-3, 1.0, 1.0e-3]))],
                          ids=["omega_above_table", "amplitude_above_table"])
 def test_table_rejects_queries_outside(omega, amplitude):
-    table = FBS_SystemComplexStiffnessExperimental(*_table(_soft_law))
+    table = ComplexStiffnessTable(*_table(_soft_law))
     with pytest.raises(ValueError):
-        table.complex_stiffness(omega, amplitude)
+        table.stiffness(omega, amplitude)

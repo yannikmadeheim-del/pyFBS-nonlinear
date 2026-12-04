@@ -8,17 +8,17 @@ Two formulations of this joint, each solved with three Jacobians (analytic, forw
 differences, central differences):
 
     complex stiffness   first harmonic only; closed-form first-harmonic stiffness of the law,
-                        k* = k + 3/4 alpha a^2 + i omega c, solved with ComplexStiffness
+                        k* = k + 3/4 alpha a^2 + i omega c, solved with a ComplexStiffnessJoint
     AFT                 harmonics 1, 3, 5, 7; the law is evaluated in the time domain
 
 Result: scaled first-harmonic response at one sensor channel, one figure per formulation,
-and a table of solution points, Newton iterations and run time per pipeline.
+and a table of solution points, Newton iterations, residual evaluations and run time
+per pipeline.
 Units as in the FE model: mm, N, rad.
 """
 
 import sys
 from pathlib import Path
-from time import perf_counter
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -27,23 +27,22 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "Industrial_Application_StiffnessMap"))
 import dynamical_system as ds
 from pyfbs.nonlinearFBS import (
-    Fourier, FourierOmegaPoint, FBSProblem, FBS_System, FBS_SystemComplexStiffness,
-    ModalVPFRF, AFT, ComplexStiffness,
-    HarmonicBalanceMethod, ArcLengthParameterization, TangentPredictorBordered,
-    ForwardDifference, CentralDifference,
+    NumericalFRF, Substructures, Interface, AFTJoint, ComplexStiffnessJoint, TimeDomainLaw,
+    ComplexStiffnessLaw, FBSProblem, Solver, NewtonSettings, StepLengthControl,
+    Analytic, FiniteDifference, ForwardDifference, CentralDifference,
 )
 
 # --- Parameters ---------------------------------------------------------------
 F_LO, F_HI = 5.0, 200.0              # continuation window [Hz]
-SAMPLE_NUMBER = 37
+N_T = 37                             # time samples per period
 MODAL_DAMPING = 0.01
 F0 = 10.0                            # excitation amplitude [N]
 F_DIR = (0.0, 1.0, 0.0)              # VP force direction, global axes, unit length
 OUT_CHANNEL = "Subframe Sensor middle y"
 
 HARMONICS = {"Complex stiffness": [1], "AFT": [1, 3, 5, 7]}
-JACOBIANS = {"analytic": None, "forward differences": ForwardDifference(),
-             "central differences": CentralDifference()}
+JACOBIANS = {"analytic": Analytic(), "forward differences": FiniteDifference(ForwardDifference()),
+             "central differences": FiniteDifference(CentralDifference())}
 STYLES = {"analytic": dict(color="k", lw=2.0),
           "forward differences": dict(color="C0", ls="--"),
           "central differences": dict(color="C1", ls=":")}
@@ -60,106 +59,73 @@ ALPHA = per_dof(-5.0, -5e5)          # N/mm^3, N*mm/rad^3
 w_lo, w_hi = 2 * np.pi * F_LO, 2 * np.pi * F_HI
 
 
-class BushingSetup:
-    """Coupling and excitation on the interface of ds, shared by both formulations."""
-
-    def __init__(self):
-        self.B_coupling = ds.Bc
-        self.B_coupling_f = ds.Bf
-        self.sample_number = SAMPLE_NUMBER
-        self.omega_ref = 1.0
-
-    def external_term(self, tau):
-        f = np.zeros((len(tau), ds.N_in, 1))
-        f[:, ds.inp_vp:ds.inp_vp + 3, 0] = F0 * np.asarray(F_DIR) * np.cos(tau)[:, None]
-        return f
-
-
-class CubicBushing(BushingSetup, FBS_System):
+class CubicBushing(TimeDomainLaw):
     """Time-domain law f = k u + c v + alpha u^3."""
 
-    def interface_force(self, u_rel, u_rel_dot, tau):
-        return K[:, None] * u_rel + C[:, None] * u_rel_dot + ALPHA[:, None] * u_rel ** 3
+    def force(self, q, qdot, tau):
+        return K[:, None] * q + C[:, None] * qdot + ALPHA[:, None] * q ** 3
 
-    def jacobian_interface_force(self, u_rel, u_rel_dot, tau):
-        return (K + 3 * ALPHA * u_rel[:, :, 0] ** 2)[:, :, None] * np.eye(ds.N_IF)
+    def jacobian_q(self, q, qdot, tau):
+        return (K + 3 * ALPHA * q[:, :, 0] ** 2)[:, :, None] * np.eye(ds.N_IF)
 
-    def jacobian_interface_force_qdot(self, u_rel, u_rel_dot, tau):
+    def jacobian_qdot(self, q, qdot, tau):
         return np.broadcast_to(np.diag(C), (len(tau), ds.N_IF, ds.N_IF))
 
 
-class CubicBushingFirstHarmonic(BushingSetup, FBS_SystemComplexStiffness):
+class CubicBushingFirstHarmonic(ComplexStiffnessLaw):
     """First-harmonic stiffness of the same law: k* = k + 3/4 alpha a^2 + i omega c."""
 
-    def complex_stiffness(self, omega, amplitude):
+    def stiffness(self, omega, amplitude):
         return K + 0.75 * ALPHA * amplitude ** 2 + 1j * omega * C
 
-    def complex_stiffness_derivative_amplitude(self, omega, amplitude):
+    def derivative_amplitude(self, omega, amplitude):
         return 1.5 * ALPHA * amplitude + 0j
 
-    def complex_stiffness_derivative_omega(self, omega, amplitude):
+    def derivative_omega(self, omega, amplitude):
         return 1j * C
 
 
-# --- System and solver --------------------------------------------------------
-provider = ModalVPFRF.from_substructures([(ds.MK_SF, ds.vpt_SF, ds.chn_SF, ds.imp_SF),
-                                          (ds.MK_CA, ds.vpt_CA, ds.chn_CA, ds.imp_CA)],
-                                         modal_damping=MODAL_DAMPING)
+# --- Substructures and solver ---------------------------------------------------
+provider = NumericalFRF.from_substructures([(ds.MK_SF, ds.vpt_SF, ds.chn_SF, ds.imp_SF),
+                                            (ds.MK_CA, ds.vpt_CA, ds.chn_CA, ds.imp_CA)],
+                                           modal_damping=MODAL_DAMPING)
+substructures = Substructures(provider, excitation=ds.excitation(F0, F_DIR))
 row = list(ds.channel_names).index(OUT_CHANNEL)
 
 
-def solve(formulation, finite_difference):
+def solve(formulation, jacobian):
     """Upward sweep from w_lo to w_hi.
 
     :param formulation: key of HARMONICS
-    :param finite_difference: scheme for the Jacobians, None for the analytic ones
-    :return: f [Hz], scaled first-harmonic response |U| / F0 at OUT_CHANNEL, solution set
+    :param jacobian: Jacobian choice of the solver
+    :return: f [Hz], scaled first-harmonic response |U| / F0 at OUT_CHANNEL, branch
     """
-    harmonics = HARMONICS[formulation]
-    HarmonicBalanceMethod.update_dependencies(harmonics, SAMPLE_NUMBER)   # before FBSProblem
     if formulation == "Complex stiffness":
-        system, method = CubicBushingFirstHarmonic(), ComplexStiffness()
+        joint = ComplexStiffnessJoint(CubicBushingFirstHarmonic())
     else:
-        system, method = CubicBushing(), AFT()
-    problem = FBSProblem(system, provider, method, finite_difference=finite_difference)
-    solver = HarmonicBalanceMethod(harmonics=harmonics, freq_domain_ode=problem,
-                                   corrector_parameterization=ArcLengthParameterization,
-                                   predictor=TangentPredictorBordered)
-
-    # reference direction omega = +1: sweep upward
-    ig = FourierOmegaPoint.zero_amplitude(dimension=ds.N_IF, omega=w_lo)
-    rd = FourierOmegaPoint.new_from_first_harmonic(np.zeros((ds.N_IF, 1), complex), omega=1.0)
-
-    ss = solver.solve_and_continue(
-        initial_guess=ig, initial_reference_direction=rd,
-        maximum_number_of_solutions=50000,
-        angular_frequency_range=[w_lo, w_hi],
-        solver_kwargs={"maximum_iterations": 200, "absolute_tolerance": 1e-8},
-        step_length_adaptation_kwargs={"base": 2.0, "initial_step_length": 0.01,
-                                       "maximum_step_length": 5.0,
-                                       "minimum_step_length": 1e-6,
-                                       "goal_number_of_iterations": 3},
-        jacobian_update_frequency=1)
-
-    # compute_full_response recovers all channels from the interface gap (Newton unknown)
-    i_h1 = [int(h) for h in Fourier.harmonics].index(1)
-    u1 = np.array([problem.compute_full_response(four, w).coefficients[i_h1, row, 0]
-                   for four, w in zip(ss.fourier, ss.omega)]) * 2.0 / Fourier.number_of_time_samples
-    return np.asarray(ss.omega) / (2 * np.pi), np.abs(u1) / F0, ss
+        joint = AFTJoint(CubicBushing())
+    problem = FBSProblem(substructures, Interface(ds.Bc, B_f=ds.Bf, joints=[joint]))
+    solver = Solver(harmonics=HARMONICS[formulation], n_time_samples=N_T, jacobian=jacobian,
+                    newton=NewtonSettings(maximum_iterations=200, tolerance=1e-8, jacobian_update_frequency=1),
+                    step=StepLengthControl(initial=0.01, minimum=1e-6, maximum=5.0, target_iterations=3))
+    branch = solver.continuation(problem, omega_range=(w_lo, w_hi), start="zero", direction=+1,
+                                 maximum_points=50000)
+    U = branch.response(dofs=[row], harmonic=1)[:, 0]
+    return branch.omega / (2 * np.pi), np.abs(U) / F0, branch
 
 
 curves, statistics = {}, []
 for formulation in HARMONICS:
-    for jacobian, scheme in JACOBIANS.items():
+    for jacobian, choice in JACOBIANS.items():
         print(f"\n--- {formulation}, harmonics {HARMONICS[formulation]}, {jacobian} Jacobian ---")
-        start = perf_counter()
-        f, U, ss = solve(formulation, scheme)
-        statistics.append((formulation, jacobian, len(ss), sum(ss.iterations), perf_counter() - start))
+        f, U, branch = solve(formulation, choice)
+        statistics.append((formulation, jacobian, len(branch), sum(branch.iterations),
+                           sum(branch.residual_evaluations), branch.time))
         curves[formulation, jacobian] = (f, U)
 
-print(f"\n{'formulation':<19}{'Jacobian':<22}{'points':>8}{'iterations':>12}{'time [s]':>10}")
-for formulation, jacobian, points, iterations, seconds in statistics:
-    print(f"{formulation:<19}{jacobian:<22}{points:>8d}{iterations:>12d}{seconds:>10.1f}")
+print(f"\n{'formulation':<19}{'Jacobian':<22}{'points':>8}{'iterations':>12}{'residuals':>11}{'time [s]':>10}")
+for formulation, jacobian, points, iterations, residuals, seconds in statistics:
+    print(f"{formulation:<19}{jacobian:<22}{points:>8d}{iterations:>12d}{residuals:>11d}{seconds:>10.1f}")
 
 # --- Plot ---------------------------------------------------------------------
 # continuation order, not sorted: a nonlinear response can fold over

@@ -16,14 +16,14 @@ import matplotlib.pyplot as plt
 
 import dynamical_system as ds
 from pyfbs.nonlinearFBS import (
-    Fourier, FourierOmegaPoint, FBSProblem, ExperimentalFRF, AFT,
-    HarmonicBalanceMethod, ArcLengthParameterization, TangentPredictorBordered,
+    ExperimentalFRF, Substructures, HarmonicForce, Interface, AFTJoint, FBSProblem,
+    Solver, NewtonSettings, StepLengthControl,
 )
 
 # --- Parameters ------------------------------------------------------------------
 F_LO, F_HI = 5.0, 1000.0             # continuation window [Hz]
 HARMONICS = [1, 3, 5, 7, 9]
-SAMPLE_NUMBER = 37
+N_T = 37                             # time samples per period
 
 # bushing parameters in SI; ds.bushing_parameters_from_si converts them to mm
 K_TRANS, K_ROT = 2e5, 1e2                # N/m, N*m/rad
@@ -35,43 +35,28 @@ F0 = 1000.0                          # excitation amplitude [N]
 F_DIR = (-0.05350373458516386, -0.9486340478194893, 0.3118185268758923)   # VP force direction, global axes (old impact)
 OUT_CH = {"x": 12, "y": 13, "z": 14}     # output sensor channels (Subframe, group 20)
 
-# --- System and solver -----------------------------------------------------------
+# --- Substructures, interface, solver --------------------------------------------
 bushing = ds.bushing_parameters_from_si(K_TRANS, K_ROT, C_TRANS, C_ROT,
                                         ALPHA_TRANS, ALPHA_ROT, BETA_TRANS, BETA_ROT)
 w_lo, w_hi = 2 * np.pi * F_LO, 2 * np.pi * F_HI
 
-provider = ExperimentalFRF(ds.omega, ds.Y)
-system = ds.Subframe_ControlArm(**bushing, F0=F0, F_dir=F_DIR, sample_number=SAMPLE_NUMBER)
+substructures = Substructures(ExperimentalFRF(ds.omega, ds.Y),
+                              excitation=HarmonicForce(dofs=ds.inp_vp + np.arange(3),
+                                                       amplitude=F0 * np.asarray(F_DIR, float)))
+interface = Interface(ds.Bc, B_f=ds.Bf, joints=[AFTJoint(ds.BushingLaw(**bushing))])
+problem = FBSProblem(substructures, interface)
+solver = Solver(harmonics=HARMONICS, n_time_samples=N_T,
+                newton=NewtonSettings(maximum_iterations=200, tolerance=1e-8, jacobian_update_frequency=1),
+                step=StepLengthControl(initial=0.01, minimum=1e-6, maximum=10, target_iterations=3, growth=3))
 
-HarmonicBalanceMethod.update_dependencies(HARMONICS, SAMPLE_NUMBER)   # before FBSProblem
-problem = FBSProblem(system, provider, AFT())
-solver = HarmonicBalanceMethod(harmonics=HARMONICS, freq_domain_ode=problem,
-                               corrector_parameterization=ArcLengthParameterization,
-                               predictor=TangentPredictorBordered)
-
-# downward sweep: start at w_hi, reference direction omega = -1
-ig = FourierOmegaPoint.zero_amplitude(dimension=ds.N_IF, omega=w_hi)
-rd = FourierOmegaPoint.new_from_first_harmonic(np.zeros((ds.N_IF, 1), complex), omega=-1.0)
-
-ss = solver.solve_and_continue(
-    initial_guess=ig, initial_reference_direction=rd,
-    maximum_number_of_solutions=10000,
-    angular_frequency_range=[w_lo, w_hi],
-    solver_kwargs={"maximum_iterations": 200, "absolute_tolerance": 1e-8},
-    step_length_adaptation_kwargs={"base": 2.0, "initial_step_length": 0.01,
-                                   "maximum_step_length": 10,
-                                   "minimum_step_length": 1e-6,
-                                   "goal_number_of_iterations": 3},
-    jacobian_update_frequency=1, verbose=True)
+# downward sweep: zero start at w_hi
+branch = solver.continuation(problem, omega_range=(w_lo, w_hi), start="zero", direction=-1,
+                             maximum_points=10000)
 
 # --- Output sensor ---------------------------------------------------------------
-# compute_full_response recovers all channels from the interface gap (Newton unknown)
-Nt = Fourier.number_of_time_samples
-i_h1 = [int(h) for h in Fourier.harmonics].index(1)
-
-omega = np.asarray(ss.omega)
-u1 = np.array([problem.compute_full_response(four, w).coefficients[i_h1, list(OUT_CH.values()), 0]
-               for four, w in zip(ss.fourier, ss.omega)]) * 2.0 / Nt     # 1st harmonic [mm]
+# the response recovers all channels from the interface gap (Newton unknown)
+omega = branch.omega
+u1 = branch.response(dofs=list(OUT_CH.values()), harmonic=1)              # 1st harmonic [mm]
 accelerance = omega[:, None] ** 2 * u1 * 1e-3 / F0                         # [m/s^2/N]
 
 # --- Plot ------------------------------------------------------------------------

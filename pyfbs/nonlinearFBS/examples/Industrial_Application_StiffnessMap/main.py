@@ -8,7 +8,7 @@ acts on the 12 interface DoFs as a diagonal, amplitude-dependent first-harmonic 
 
     F_j = k*_j(omega, a_j) Q_rel,j
 
-interpolated by FBS_SystemComplexStiffnessExperimental and solved with ComplexStiffness.
+interpolated by ComplexStiffnessTable and solved with a ComplexStiffnessJoint.
 
 Excitation along F_DIR at the virtual point of the ControlArm tip (group 10), solved for several
 force levels. The linear sheets 'Constant linear' and 'Frequency dependent' of the table are
@@ -21,10 +21,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 import dynamical_system as ds
-from pyfbs.nonlinearFBS import (
-    Fourier, FourierOmegaPoint, FBSProblem, ComplexStiffness,
-    HarmonicBalanceMethod, ArcLengthParameterization, TangentPredictorBordered,
-)
+from pyfbs.nonlinearFBS import FBSProblem, Substructures, Solver, NewtonSettings, StepLengthControl
 
 # --- Bushing stiffness maps ---------------------------------------------------
 # Workbook of each bushing, in the layout of ds.MOUNT_XLSX. For another layout, build the
@@ -40,8 +37,8 @@ LINEAR_MAPS = list(ds.LINEAR_SHEETS)             # linear sheets to solve, [] fo
 
 # --- Parameters ---------------------------------------------------------------
 F_LO, F_HI = 1.2, 196.0              # continuation window [Hz]
-HARMONICS = [1]                      # ComplexStiffness is a first-harmonic law
-SAMPLE_NUMBER = 37
+HARMONICS = [1]                      # the complex stiffness is a first-harmonic law
+N_T = 37                             # time samples per period
 FORCE_LEVELS = [0.1, 0.2, 0.5, 1.0, 2.0]   # excitation amplitudes F0 [N]
 F_DIR = (0.0, 1.0, 0.0)              # VP force direction, global axes, unit length
 
@@ -62,8 +59,10 @@ if not (omega_grid[0] <= 0.98 * w_lo and 1.02 * w_hi <= omega_grid[-1]):
                      f"table range [{omega_grid[0] / (2 * np.pi):.4g}, "
                      f"{omega_grid[-1] / (2 * np.pi):.4g}] Hz")
 
-# --- System and solver --------------------------------------------------------
-HarmonicBalanceMethod.update_dependencies(HARMONICS, SAMPLE_NUMBER)   # before FBSProblem
+# --- Problem and solver -------------------------------------------------------
+solver = Solver(harmonics=HARMONICS, n_time_samples=N_T,
+                newton=NewtonSettings(maximum_iterations=200, tolerance=1e-8, jacobian_update_frequency=1),
+                step=StepLengthControl(initial=0.01, minimum=1e-6, maximum=0.5, target_iterations=3))
 
 
 def solve(stiffness_table, F0):
@@ -71,66 +70,36 @@ def solve(stiffness_table, F0):
 
     :param stiffness_table: omega_grid, amplitude_grid, K_table of the joint
     :param F0: excitation amplitude [N]
-    :return: FBSProblem, solution set
+    :return: Branch
     """
-    system = ds.Subframe_ControlArmStiffnessMap(*stiffness_table, F0=F0, F_dir=F_DIR,
-                                                sample_number=SAMPLE_NUMBER)
-    problem = FBSProblem(system, ds.provider, ComplexStiffness())
-    solver = HarmonicBalanceMethod(harmonics=HARMONICS, freq_domain_ode=problem,
-                                   corrector_parameterization=ArcLengthParameterization,
-                                   predictor=TangentPredictorBordered)
-
-    # reference direction omega = +1: sweep upward
-    ig = FourierOmegaPoint.zero_amplitude(dimension=ds.N_IF, omega=w_lo)
-    rd = FourierOmegaPoint.new_from_first_harmonic(np.zeros((ds.N_IF, 1), complex), omega=1.0)
-
-    ss = solver.solve_and_continue(
-        initial_guess=ig, initial_reference_direction=rd,
-        maximum_number_of_solutions=50000,
-        angular_frequency_range=[w_lo, w_hi],
-        solver_kwargs={"maximum_iterations": 200, "absolute_tolerance": 1e-8},
-        step_length_adaptation_kwargs={"base": 2.0, "initial_step_length": 0.01,
-                                       "maximum_step_length": 0.5,
-                                       "minimum_step_length": 1e-6,
-                                       "goal_number_of_iterations": 3},
-        jacobian_update_frequency=1, verbose=False)
-    return problem, ss
-
-
-Nt = Fourier.number_of_time_samples
-
-
-def scaled_response(problem, ss, F0):
-    """Complex first-harmonic response U / F0 of all channels, shape (points, N_out).
-
-    compute_full_response recovers all channels from the interface gap (Newton unknown).
-    """
-    u1 = np.array([problem.compute_full_response(four, w).coefficients[0, :, 0]
-                   for four, w in zip(ss.fourier, ss.omega)]) * 2.0 / Nt     # 1st harmonic [mm]
-    return u1 / F0
+    problem = FBSProblem(Substructures(ds.provider, excitation=ds.excitation(F0, F_DIR)),
+                         ds.interface(stiffness_table))
+    return solver.continuation(problem, omega_range=(w_lo, w_hi), start="zero", direction=+1,
+                               maximum_points=50000, verbose=False)
 
 
 curves = {}                          # label -> (f [Hz], scaled response)
 print("F0 [N]   largest amplitude / largest tabulated level   DoF   f [Hz]")
 for F0 in FORCE_LEVELS:
-    problem, ss = solve(table, F0)
+    branch = solve(table, F0)
 
     # --- Interface amplitudes -------------------------------------------------
     # amplitudes above the largest tabulated level stop the continuation
-    a = np.array([2.0 / Nt * np.abs(four.coefficients[0, :, 0]) for four in ss.fourier])
+    a = np.abs(branch.Q_rel(harmonic=1))
     ratio = a / amplitude_grid[-1]
     i_point, j_dof = np.unravel_index(np.argmax(ratio), ratio.shape)
-    f = np.asarray(ss.omega) / (2 * np.pi)
+    f = branch.omega / (2 * np.pi)
     print(f"{F0:6.2f}   {ratio[i_point, j_dof]:43.3f}   {j_dof:3d}   {f[i_point]:6.1f}")
 
-    curves[f"{F0:g} N"] = (f, scaled_response(problem, ss, F0))
+    # complex first-harmonic response U / F0 of all channels, recovered from the interface gap
+    curves[f"{F0:g} N"] = (f, branch.response(harmonic=1) / F0)
 
 # --- Linear maps --------------------------------------------------------------
 for sheet in LINEAR_MAPS:
     freq_table = BUSHING_1["freq"]
     K_linear = ds.linear_stiffness(sheet, freq_table, TABLE_1, TABLE_2)
-    problem, ss = solve(ds.flat_table(K_linear, freq_table), 1.0)
-    curves[sheet] = (np.asarray(ss.omega) / (2 * np.pi), scaled_response(problem, ss, 1.0))
+    branch = solve(ds.flat_table(K_linear, freq_table), 1.0)
+    curves[sheet] = (branch.omega / (2 * np.pi), branch.response(harmonic=1))
 
 # --- Plot ---------------------------------------------------------------------
 row = {str(name): i for i, name in enumerate(ds.channel_names)}
