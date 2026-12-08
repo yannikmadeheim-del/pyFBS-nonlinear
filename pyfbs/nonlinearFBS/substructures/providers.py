@@ -424,81 +424,150 @@ class ExperimentalFRF(FRFProvider):
 
 class ExperimentalAmplitudeFRF(AmplitudeFRFProvider):
     """
-    First-harmonic receptance of one amplitude-dependent substructure from tabulated
-    (e.g. response-controlled) measurements Y(omega_p, a_q), interpolated with bicubic
-    splines over (omega, a), separately for the real and imaginary part of every entry.
+    First-harmonic receptance of one amplitude-dependent substructure from
+    response-controlled measurements.
 
-    All columns of one table entry (omega_p, a_q) belong to the same amplitude a_q at the
-    control DoF. Below the smallest tabulated amplitude the value of the smallest level is
-    held (linear small-amplitude limit, zero amplitude derivative); an amplitude above the
-    largest level or a frequency outside the grid raises ValueError.
+    One run per input j (shaker position) and level a_q: the controller holds the
+    first-harmonic amplitude at the control DoF c at |Q_c| = a_q, and the run records the
+    shaker force F_j and the responses Q_o at all outputs on the frequency lines omega_p.
 
-    :param omega: frequency grid, strictly increasing, shape (P,) [rad/s], P >= 4
-    :param amplitude: amplitude grid at the control DoF, strictly increasing, shape (M,),
-        M >= 4, physical peak amplitude in the units of Y
-    :param Y: receptance table, shape (P, M, n_out, n_in), complex
-    :param control_dof: local output index of the control DoF
+    Every run is first expressed in the phase reference of its control response, in which
+    Q_c = a_c is real, with a_c = |Q_c| the measured amplitude at the control DoF. Between
+    the levels, the response per control amplitude Q_o/a_c and the force per control
+    amplitude F_j/a_c are interpolated with bicubic splines over (omega, ln a), separately
+    for the real and imaginary part, and
+
+        Y_oj(omega, a) = (Q_o/a_c) / (F_j/a_c).
+
+    Both vary smoothly with a, whereas Y has a resonance peak that moves with a. The
+    result does not depend on the phase reference the runs were recorded in. Q_c must not
+    vanish in any run.
+
+    Below the smallest level the value of the smallest level is held (linear
+    small-amplitude limit, zero amplitude derivative) and a warning is issued; an
+    amplitude above the largest level or a frequency outside the grid raises ValueError.
+
+    :param omega: frequency lines, strictly increasing, shape (P,) [rad/s], P >= 4
+    :param amplitude: levels a_q held at the control DoF, positive and strictly
+        increasing, shape (M,), M >= 4, physical peak displacement amplitude
+    :param Q: complex first-harmonic displacement responses, shape (P, M, n_out, n_in):
+        Q[p, q, o, j] at output o in the run with the shaker at input j, level a_q,
+        frequency line omega_p
+    :param F: complex first-harmonic shaker forces, shape (P, M, n_in): F[p, q, j] in the
+        same run and the same phase reference as Q
+    :param control_dof: output index of the control DoF c
     """
 
-    def __init__(self, omega, amplitude, Y, control_dof):
+    def __init__(self, omega, amplitude, Q, F, control_dof):
         self.omega_grid = np.asarray(omega, dtype=float)
         self.amplitude_grid = np.asarray(amplitude, dtype=float)
-        self.Y_table = np.asarray(Y, dtype=complex)
-        if self.omega_grid.ndim != 1 or self.amplitude_grid.ndim != 1 or self.Y_table.ndim != 4:
-            raise ValueError("omega and amplitude must be 1D and Y 4D (P, M, n_out, n_in)")
-        if self.Y_table.shape[:2] != (len(self.omega_grid), len(self.amplitude_grid)):
-            raise ValueError(f"Y must have shape (P, M, n_out, n_in) with (P, M) = "
-                             f"({len(self.omega_grid)}, {len(self.amplitude_grid)}), got {self.Y_table.shape}")
+        self.Q = np.asarray(Q, dtype=complex)
+        self.F = np.asarray(F, dtype=complex)
+        if self.omega_grid.ndim != 1 or self.amplitude_grid.ndim != 1:
+            raise ValueError("omega and amplitude must be 1D")
+        grid = (len(self.omega_grid), len(self.amplitude_grid))
+        if self.Q.ndim != 4 or self.Q.shape[:2] != grid:
+            raise ValueError(f"Q must have shape (P, M, n_out, n_in) with (P, M) = {grid}, got {self.Q.shape}")
+        if self.F.shape != grid + (self.Q.shape[3],):
+            raise ValueError(f"F must have shape (P, M, n_in) = {grid + (self.Q.shape[3],)}, got {self.F.shape}")
         if not np.all(np.diff(self.omega_grid) > 0) or not np.all(np.diff(self.amplitude_grid) > 0):
             raise ValueError("omega and amplitude grids must be strictly increasing")
         if len(self.omega_grid) < 4 or len(self.amplitude_grid) < 4:
             raise ValueError("at least 4 samples along each axis are needed for bicubic splines")
+        if self.amplitude_grid[0] <= 0:
+            raise ValueError("amplitude levels must be positive: the table is interpolated in ln a")
         self._control_dof = int(control_dof)
         if not 0 <= self._control_dof < self.n_dofs_out:
             raise ValueError(f"control_dof must lie in [0, {self.n_dofs_out})")
+        if np.any(self.Q[:, :, self._control_dof, :] == 0):
+            raise ValueError("the control response Q_c must be nonzero in every run")
         self.reference_amplitude = float(self.amplitude_grid[0])
-        self._splines = {}                 # (out, in) -> (spline of Re, spline of Im)
+        self.log_amplitude_grid = np.log(self.amplitude_grid)
+        self._force_splines = {}           # j -> splines (Re, Im) of F_j/a_c
+        self._response_splines = {}        # (o, j) -> splines (Re, Im) of Q_o/a_c
 
     @property
     def n_dofs_out(self) -> int:
-        return self.Y_table.shape[2]
+        return self.Q.shape[2]
 
     @property
     def n_dofs_in(self) -> int:
-        return self.Y_table.shape[3]
+        return self.Q.shape[3]
 
     @property
     def control_dof(self) -> int:
         return self._control_dof
 
-    def _spline(self, row, column):
-        if (row, column) not in self._splines:
-            entry = self.Y_table[:, :, row, column]
-            self._splines[(row, column)] = (RectBivariateSpline(self.omega_grid, self.amplitude_grid, entry.real),
-                                            RectBivariateSpline(self.omega_grid, self.amplitude_grid, entry.imag))
-        return self._splines[(row, column)]
+    def _complex_spline(self, values):
+        """Bicubic splines (Re, Im) of values, shape (P, M), over (omega, ln a)."""
+        return (RectBivariateSpline(self.omega_grid, self.log_amplitude_grid, values.real),
+                RectBivariateSpline(self.omega_grid, self.log_amplitude_grid, values.imag))
+
+    def _control_reference(self, column):
+        """Measured control amplitude a_c = |Q_c| and phase factor Q_c/a_c of every run with
+        the shaker at input j = column, shape (P, M) each."""
+        control = self.Q[:, :, self._control_dof, column]
+        a_c = np.abs(control)
+        return a_c, control / a_c
+
+    def _force_spline(self, column):
+        """Splines of the force per control amplitude F_j/a_c, j = column."""
+        if column not in self._force_splines:
+            a_c, phase = self._control_reference(column)
+            self._force_splines[column] = self._complex_spline(self.F[:, :, column] / phase / a_c)
+        return self._force_splines[column]
+
+    def _response_spline(self, row, column):
+        """Splines of the response per control amplitude Q_o/a_c, o = row, j = column."""
+        if (row, column) not in self._response_splines:
+            a_c, phase = self._control_reference(column)
+            self._response_splines[(row, column)] = self._complex_spline(self.Q[:, :, row, column] / phase / a_c)
+        return self._response_splines[(row, column)]
+
+    @staticmethod
+    def _spline_value(splines, omega, log_amplitude, d_omega=0, d_log_amplitude=0):
+        spline_re, spline_im = splines
+        return (spline_re.ev(omega, log_amplitude, dx=d_omega, dy=d_log_amplitude)
+                + 1j * spline_im.ev(omega, log_amplitude, dx=d_omega, dy=d_log_amplitude))
 
     def _evaluate(self, omega, amplitude, harmonics, out_dofs, in_dofs, d_omega=0, d_amplitude=0):
-        """Y or one partial derivative at [out_dofs, in_dofs], shape (1, |out|, |in|)."""
+        """Y or one partial derivative at [out_dofs, in_dofs], shape (1, |out|, |in|).
+
+        The splines give the partial derivatives of Q_o/a_c and F_j/a_c analytically (dx, dy of
+        RectBivariateSpline.ev). From Y_oj = (Q_o/a_c) / (F_j/a_c), a partial derivative is
+        dY_oj = (d(Q_o/a_c) - Y_oj d(F_j/a_c)) / (F_j/a_c), and d/da = (1/a) d/d(ln a)."""
         self.check_first_harmonic(harmonics)
         if not self.omega_grid[0] <= omega <= self.omega_grid[-1]:
             raise ValueError(f"omega = {omega:.6g} rad/s is outside the table "
                              f"[{self.omega_grid[0]:.6g}, {self.omega_grid[-1]:.6g}] rad/s")
         if amplitude > self.amplitude_grid[-1]:
-            raise ValueError(f"amplitude {amplitude:.6g} above the largest tabulated level "
+            raise ValueError(f"amplitude {amplitude:.6g} above the largest measured level "
                              f"{self.amplitude_grid[-1]:.6g}")
         if amplitude < self.amplitude_grid[0]:
-            warnings.warn("ExperimentalAmplitudeFRF: amplitude below the smallest tabulated level - "
-                          "holding the value of the smallest level (linear small-amplitude limit)")
+            warnings.warn(f"ExperimentalAmplitudeFRF: amplitude {amplitude:.6g} below the smallest measured level "
+                          f"{self.amplitude_grid[0]:.6g} - holding the value of that level (linear "
+                          f"small-amplitude limit)")
             if d_amplitude:
                 return np.zeros((1, np.size(out_dofs), np.size(in_dofs)), dtype=complex)
             amplitude = self.amplitude_grid[0]
+        log_amplitude = np.log(amplitude)
+        derivative = d_omega or d_amplitude
         values = np.empty((np.size(out_dofs), np.size(in_dofs)), dtype=complex)
-        for i, row in enumerate(np.atleast_1d(out_dofs)):
-            for j, column in enumerate(np.atleast_1d(in_dofs)):
-                spline_re, spline_im = self._spline(int(row), int(column))
-                values[i, j] = (spline_re.ev(omega, amplitude, dx=d_omega, dy=d_amplitude)
-                                + 1j * spline_im.ev(omega, amplitude, dx=d_omega, dy=d_amplitude))
+        for j, column in enumerate(np.atleast_1d(in_dofs)):
+            force_spline = self._force_spline(int(column))
+            force = self._spline_value(force_spline, omega, log_amplitude)
+            if derivative:
+                d_force = self._spline_value(force_spline, omega, log_amplitude, d_omega, d_amplitude)
+            for i, row in enumerate(np.atleast_1d(out_dofs)):
+                response_spline = self._response_spline(int(row), int(column))
+                Y_entry = self._spline_value(response_spline, omega, log_amplitude) / force
+                if derivative:
+                    d_response = self._spline_value(response_spline, omega, log_amplitude, d_omega, d_amplitude)
+                    values[i, j] = (d_response - Y_entry * d_force) / force
+                else:
+                    values[i, j] = Y_entry
+        if d_amplitude:
+            values /= amplitude
         return values[None]
 
     def frf(self, omega, harmonics, out_dofs, in_dofs, amplitude=None):

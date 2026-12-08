@@ -663,13 +663,16 @@ def test_amplitude_layer_invalid_configurations_are_rejected():
 # better-damped substructure A: its own resonances must be resolvable by the table
 TABLE_BETA, TABLE_ALPHA = 2.0e-3, 1.0e12
 TABLE_OMEGA = np.linspace(40.0, 66.0, 53)
-TABLE_AMPLITUDE = np.linspace(0.0, 1.5e-4, 31)
+TABLE_AMPLITUDE = np.geomspace(5.0e-6, 1.5e-4, 31)
 
 
-def _amplitude_table(provider, omega_grid, amplitude_grid):
-    """Synthetic measured data: Y(omega_p, a_q) of all DoFs, (P, M, n, n)."""
+def _rct_runs(provider, omega_grid, amplitude_grid):
+    """Synthetic response-controlled runs with control DoF 0 and a shaker at every DoF:
+    the force that holds Q_0 = a (real), F (P, M, n), and the responses Q = Y F, (P, M, n, n)."""
     dofs = np.arange(provider.n_dofs_out)
-    return np.array([[provider.frf(w, [1], dofs, dofs, a)[0] for a in amplitude_grid] for w in omega_grid])
+    Y = np.array([[provider.frf(w, [1], dofs, dofs, a)[0] for a in amplitude_grid] for w in omega_grid])
+    F = amplitude_grid[None, :, None] / Y[:, :, 0, :]
+    return Y * F[:, :, None, :], F
 
 
 def _table_setup(omega_grid=TABLE_OMEGA, amplitude_grid=TABLE_AMPLITUDE):
@@ -677,7 +680,7 @@ def _table_setup(omega_grid=TABLE_OMEGA, amplitude_grid=TABLE_AMPLITUDE):
     system = _DuffingCoupled(alpha=TABLE_ALPHA, beta=TABLE_BETA)
     analytic = system.analytic_A()
     table = ExperimentalAmplitudeFRF(omega_grid, amplitude_grid,
-                                     _amplitude_table(analytic, omega_grid, amplitude_grid), control_dof=0)
+                                     *_rct_runs(analytic, omega_grid, amplitude_grid), control_dof=0)
     return system, analytic, table
 
 
@@ -711,14 +714,30 @@ def test_experimental_amplitude_frf_domain_rules():
     with pytest.raises(ValueError):
         table.frf(55.0, [1, 3], dofs, dofs, 5.0e-5)
 
-    Y = table.Y_table
-    for arguments in ((omega_grid[::-1], amplitude_grid, Y[::-1]),          # not increasing
-                      (omega_grid[:3], amplitude_grid, Y[:3]),              # fewer than 4 samples
-                      (omega_grid, amplitude_grid, Y[:, :, 0, 0])):         # wrong table shape
+    Q, F = table.Q, table.F
+    for arguments in ((omega_grid[::-1], amplitude_grid, Q[::-1], F[::-1]),  # not increasing
+                      (omega_grid[:3], amplitude_grid, Q[:3], F[:3]),        # fewer than 4 samples
+                      (omega_grid, amplitude_grid - 2.0e-5, Q, F),           # a level at zero
+                      (omega_grid, amplitude_grid, Q[:, :, 0, 0], F),        # wrong response shape
+                      (omega_grid, amplitude_grid, Q, F[:, :, :2])):         # wrong force shape
         with pytest.raises(ValueError):
             ExperimentalAmplitudeFRF(*arguments, control_dof=0)
     with pytest.raises(ValueError):
-        ExperimentalAmplitudeFRF(omega_grid, amplitude_grid, Y, control_dof=3)
+        ExperimentalAmplitudeFRF(omega_grid, amplitude_grid, Q, F, control_dof=3)
+    Q_zero = Q.copy()
+    Q_zero[0, 0, 0, 1] = 0.0                                  # control response vanishes
+    with pytest.raises(ValueError):
+        ExperimentalAmplitudeFRF(omega_grid, amplitude_grid, Q_zero, F, control_dof=0)
+
+
+def test_experimental_amplitude_frf_independent_of_phase_reference():
+    _, _, table = _table_setup()
+    shift = np.exp(1j * np.random.default_rng(1).uniform(0.0, 2.0 * np.pi, table.F.shape))
+    shifted = ExperimentalAmplitudeFRF(TABLE_OMEGA, TABLE_AMPLITUDE, table.Q * shift[:, :, None, :],
+                                       table.F * shift, control_dof=0)
+    dofs = np.arange(3)
+    np.testing.assert_allclose(shifted.frf(56.0, [1], dofs, dofs, 1.0e-4),
+                               table.frf(56.0, [1], dofs, dofs, 1.0e-4))
 
 
 def test_experimental_amplitude_frf_jacobian_matches_central_differences():
