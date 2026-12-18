@@ -41,7 +41,10 @@ finally:
     os.chdir(cwd)
 
 fem = LAB / "FEM"
-xlsx = LAB / "Measurements" / "coupling_example.xlsx"
+# DoE 1 of the thesis: the interface impacts sit at the sensor channels (same points and
+# directions), so T_f = T_u^T at the virtual point; the reference rows and VP sheets are
+# those of coupling_example.xlsx
+xlsx = HERE / "collocated_sensor_coupling_example.xlsx"
 
 # --- Substructures ------------------------------------------------------------
 N_IF = 6                 # [ux, uy, uz, rx, ry, rz]
