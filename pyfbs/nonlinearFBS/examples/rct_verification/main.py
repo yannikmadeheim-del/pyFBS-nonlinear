@@ -13,17 +13,17 @@ from pyfbs.nonlinearFBS import AutomaticScaling, NewtonSettings, Solver, StepLen
 
 # compliant coupling: each case with AFT and with complex stiffness
 COMPLIANT = {
-    "C1": True,     # L - NL,    alpha_nl = 0,  alpha_c = 0
-    "C2": True,     # L - NL,    alpha_nl = 0,  alpha_c != 0
-    "C3": True,     # L - NL,    alpha_nl != 0, alpha_c = 0
-    "C4": True,     # L - NL,    alpha_nl != 0, alpha_c != 0
+    "C1": False,     # L - NL,    alpha_nl = 0,  alpha_c = 0
+    "C2": False,     # L - NL,    alpha_nl = 0,  alpha_c != 0
+    "C3": False,     # L - NL,    alpha_nl != 0, alpha_c = 0
+    "C4": False,     # L - NL,    alpha_nl != 0, alpha_c != 0
     "C5": True,     # NL_A - NL, alpha_nl != 0, alpha_c != 0
 }
 # rigid coupling
 RIGID = {
-    "R1": True,     # L - NL,    alpha_nl = 0
-    "R2": True,     # L - NL,    alpha_nl != 0
-    "R3": True,     # NL_A - NL, alpha_nl != 0
+    "R1": False,     # L - NL,    alpha_nl = 0
+    "R2": False,     # L - NL,    alpha_nl != 0
+    "R3": False,     # NL_A - NL, alpha_nl != 0
 }
 
 solver = Solver(harmonics=[1], n_time_samples=32,
