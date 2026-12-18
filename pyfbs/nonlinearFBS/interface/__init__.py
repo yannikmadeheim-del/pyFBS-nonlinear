@@ -7,9 +7,11 @@ from .aft import AFTJoint
 from .dlft import DLFTJoint
 from .complex_stiffness import ComplexStiffnessJoint
 from .interface import Interface
+from .rbe import RBE2, RBE3
 
 __all__ = [
     "TimeDomainLaw", "FrictionLaw", "ComplexStiffnessLaw", "ComplexStiffnessTable",
     "Joint", "JointPoint", "CompliantCoupling",
     "AFTJoint", "DLFTJoint", "ComplexStiffnessJoint", "Interface",
+    "RBE2", "RBE3",
 ]

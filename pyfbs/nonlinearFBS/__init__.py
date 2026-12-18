@@ -12,11 +12,14 @@ FBSProblem couples the first two; the Solver returns a Branch.
 from .substructures import (
     FRFProvider, AmplitudeFRFProvider, NumericalFRF, ExperimentalFRF, ExperimentalAmplitudeFRF,
     Substructures, Excitation, HarmonicForce, ForceTimeSeries,
+    CraigBampton, ReducedModel,
 )
 from .interface import (
     TimeDomainLaw, FrictionLaw, ComplexStiffnessLaw, ComplexStiffnessTable,
     Joint, JointPoint, CompliantCoupling, AFTJoint, DLFTJoint, ComplexStiffnessJoint, Interface,
+    RBE2, RBE3,
 )
+from .monolithic import MonolithicProblem, MonolithicState
 from .problem import FBSProblem, State
 from .solver import (
     Fourier, FourierReal, set_discretisation, physical_amplitude,
@@ -39,4 +42,5 @@ __all__ = [
     "NewtonSettings", "TangentPredictor", "SecantPredictor", "ArcLengthConstraint", "OrthogonalConstraint",
     "StepLengthControl", "FixedScaling", "AutomaticScaling", "Solver",
     "Branch",
+    "CraigBampton", "ReducedModel", "RBE2", "RBE3", "MonolithicProblem", "MonolithicState",
 ]

@@ -10,9 +10,11 @@ from .providers import (
 )
 from .excitation import Excitation, HarmonicForce, ForceTimeSeries
 from .substructures import Substructures
+from .craig_bampton import CraigBampton, ReducedModel
 
 __all__ = [
     "FRFProvider", "AmplitudeFRFProvider", "NumericalFRF", "ExperimentalFRF",
     "ExperimentalAmplitudeFRF", "Excitation", "HarmonicForce", "ForceTimeSeries",
     "Substructures",
+    "CraigBampton", "ReducedModel",
 ]
